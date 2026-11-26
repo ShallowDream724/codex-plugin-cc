@@ -77,7 +77,7 @@ test('composer routes an interrupted Claude task and an explicit final report in
   registerUI((...args) => hooks.push({ event: args[0], fn: args.at(-1) }));
   await openAgent($, 'a');
   const draw = async () => nodes(await hooks.find(h => h.event === 'ui.render').fn($, { requestId: 'codex_subagent_activity', surface: 'desktop' }, () => null));
-  const option = async () => (await draw()).find(node => node.props.key === 'codex_delivery_choice_a');
+  const option = async (key = 'codex_delivery_choice_a') => (await draw()).find(node => node.props.key === key);
   // The desktop host expects a consumed ui.press to return the element key.
   // Invoke its bottom callback again to exercise replay of a stale press.
   const press = async button => {
@@ -87,13 +87,21 @@ test('composer routes an interrupted Claude task and an explicit final report in
     await button.props.onPress(e);
   };
   const send = async text => (await draw()).find(node => node.type === 'Input').props.onSubmit(text);
-  assert.match((await option()).props.label, /^继续 Claude/);
+  const resume = 'codex_resume_task_a', separate = 'codex_ask_separately_a';
+  assert.equal((await option(resume)).props.label, '● 继续任务，结果发给 Claude');
+  assert.equal((await option(separate)).props.label, '○ 单独问 Codex');
+  await press(await option(separate));
+  await press(await option(separate));
+  assert.equal((await option(separate)).props.label, '● 单独问 Codex');
+  assert.equal((await option(resume)).props.label, '○ 继续任务，结果发给 Claude');
+  await press(await option(resume));
+  assert.equal(sends.length, 0);
   await send('继续');
   assert.deepEqual(sends.pop(), { target: 'a', message: '继续' });
-  await press(await option());
-  assert.match((await option()).props.label, /^单独提问/);
+  await press(await option(separate));
   await send('另外问一句');
   assert.deepEqual(sends.pop(), { target: 'a', message: '另外问一句', private_task: true });
+  assert.equal((await option(resume)).props.label, '● 继续任务，结果发给 Claude');
   agent.parent_continuation_pending = false;
   await observeUI($, { agents: [agent] });
   await send('仅给我看');

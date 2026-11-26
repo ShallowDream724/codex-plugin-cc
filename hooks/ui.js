@@ -2703,18 +2703,25 @@ function renderPane($, e, next) {
     if (choice) {
       const field = choice === 'continue' ? 'privateTask' : 'reportFinal';
       const checked = !!control[field];
-      const key = `codex_delivery_choice_${id}`;
-      const setChoice = () => {
-        if (control.sending || state.selected !== id || deliveryChoice(state.agents.find(agent => idOf(agent) === id)) !== choice) return;
-        if (!!control[field] !== checked) return;
-        control[field] = !checked;
-        return invalidate($);
+      const option = (key, label, value) => {
+        const select = () => {
+          if (control.sending || state.selected !== id || state.generation !== generation || deliveryChoice(state.agents.find(agent => idOf(agent) === id)) !== choice) return;
+          if (!!control[field] !== checked || checked === value) return;
+          control[field] = value;
+          return invalidate($);
+        };
+        control.navigationActions.set(key, select);
+        return Button({ key, plain: true, label, onPress: select });
       };
-      control.navigationActions.set(key, setChoice);
-      const label = choice === 'continue'
-        ? (checked ? '单独提问 · 切换为继续 Claude 的任务' : '继续 Claude 的任务 · 切换为单独提问')
-        : `${checked ? '☑' : '☐'} 把本轮最终回复发给 Claude`;
-      composer.push(Button({ key, plain: true, label, onPress: setChoice }));
+      if (choice === 'continue') {
+        composer.push(Box({ key: `codex_send_mode_${id}`, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 'sm', children: [
+          caption(`codex_send_mode_label_${id}`, '下条消息'),
+          option(`codex_resume_task_${id}`, `${checked ? '○' : '●'} 继续任务，结果发给 Claude`, false),
+          option(`codex_ask_separately_${id}`, `${checked ? '●' : '○'} 单独问 Codex`, true),
+        ] }));
+      } else {
+        composer.push(option(`codex_delivery_choice_${id}`, `${checked ? '☑' : '☐'} 把本轮最终回复发给 Claude`, !checked));
+      }
     }
     composer.push(Box({ key: `codex_input_${id}`, flexDirection: 'column', width: '100%', alignItems: 'stretch', children: [Input({ key: `codex_message_${id}_${control.inputVersion}`, placeholder: '给代理发送消息', value: control.draft, rows: 3, ...(e.surface === 'desktop' ? {} : { submitLabel: '发送' }), onInput: control.actions.input, onSubmit: control.actions.submit })] }));
     const permission = ({ 'full-access': '完全访问', 'auto-review': '自动审查', ask: '需要批准' })[selected?.permissions_mode];
