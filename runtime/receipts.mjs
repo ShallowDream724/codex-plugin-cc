@@ -105,7 +105,10 @@ class MessageReceiptIndex {
     const operations = new Set([...records.values()].filter(r => !r.thread || r.thread === agent.threadId).map(r => r.operation));
     const origins = new Set(), positions = new Set();
     for (const operation of operations) {
-      const routes = operation === 'ui_send' ? [{}, { private_task: true }, { report_to_parent: true }] : [{}];
+      const routes = operation === 'ui_send'
+        ? [{}, { report_to_parent: true }, { report_to_parent: false }].flatMap(route => [route, { ...route, private_task: true }]) : [{}];
+      if (operation === 'ui_send') routes.push(...routes.map(route => ({ ...route, expected_turn_id: turnId })),
+        ...routes.map(route => ({ ...route, expected_turn_id: null })));
       for (const target of targets) for (const route of routes) {
         const record = records.get(requestFingerprint(operation, { target, message, ...route }));
         if (!record || record.thread && record.thread !== agent.threadId) continue;

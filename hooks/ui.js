@@ -36,7 +36,7 @@ const copyIconSize = Math.max(copyIcon.length, ...Object.values(copyIcons).map(s
 const clipboardUnavailable = new Set(['no-clipboard', 'no-surface', 'unanswered']);
 const safe = (value) => String(value).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '�');
 const idOf = (agent) => agent.agent_id || agent.id;
-const summaryFields = ['name', 'model', 'reasoning_effort', 'context_source', 'permissions_mode', 'context_used_tokens', 'context_limit_tokens', 'status', 'user_paused', 'user_control_status', 'created_at_ms', 'last_activity_at_ms', 'parent_continuation_pending', 'turn_origin', 'parent_notification', 'final_report_pending'];
+const summaryFields = ['name', 'model', 'reasoning_effort', 'context_source', 'permissions_mode', 'context_used_tokens', 'context_limit_tokens', 'status', 'user_paused', 'user_control_status', 'created_at_ms', 'last_activity_at_ms', 'parent_continuation_pending', 'turn_id', 'turn_origin', 'parent_notification', 'final_report_pending'];
 const summaries = (agents) => agents.map((agent) => ({ agent_id: idOf(agent), ...Object.fromEntries(summaryFields.filter((key) => Object.hasOwn(agent, key)).map((key) => [key, agent[key]])) }));
 const entryKey = (entry) => `${entry.turn_id || ''}:${entry.id}`;
 const detailKey = (entry, filePath, view) => JSON.stringify([entryKey(entry), filePath ?? null, ...(view ? [view] : [])]);
@@ -845,10 +845,10 @@ function requestTail($, id, placement = null) {
   const page = pageFor(id);
   const pending = page.tailRequest;
   if (placement || !pending || pending.generation !== state.generation || pending.scrollGeneration !== page.scrollGeneration) {
-    page.tailRequest = { token: ++navigationSequence, generation: state.generation, scrollGeneration: page.scrollGeneration, placement,
+    page.tailRequest = { token: ++navigationSequence, attempt: 0, generation: state.generation, scrollGeneration: page.scrollGeneration, placement,
       before: { ...page.scrollGeometry, offset: state.scroll.get(id) } };
     page.tailMarkerToken = page.tailRequest.token;
-  }
+  } else if (!pending.running) pending.attempt++;
   return invalidate($);
 }
 async function revealTail($, id, token, painted = false) {
@@ -1182,12 +1182,14 @@ const controlFor = (id) => {
   return state.controls.get(id);
 };
 const active = (agent) => ['running', 'waiting', 'starting', 'compacting'].includes(agent?.status);
-function deliveryChoice(agent) {
-  if (!agent) return;
-  if (agent.final_report_pending) return;
-  if (agent.parent_continuation_pending && !active(agent)) return 'continue';
-  if (active(agent) && agent.turn_origin === 'parent') return;
-  if (['unavailable', 'unknown'].includes(agent.parent_notification?.status)) return 'report';
+function deliveryChoice(agent, control) {
+  const running = active(agent);
+  const continuing = !!agent.parent_continuation_pending;
+  const scope = running ? `active:${agent.turn_id}:${agent.turn_origin}` : `next:${agent.last_activity_at_ms}:${continuing}`;
+  const locked = agent.status === 'unknown' || (running && (agent.turn_origin !== 'user' || !agent.turn_id || agent.status !== 'running'));
+  const applied = running ? agent.turn_origin === 'parent' || !!agent.final_report_pending : continuing;
+  const checked = !locked && control.reportDraft?.scope === scope ? control.reportDraft.checked : applied;
+  return { scope, locked, checked };
 }
 const interruptible = (agent) => (!agent?.user_paused && active(agent)) || agent?.status === 'unknown' || ['stopping', 'unconfirmed'].includes(agent?.user_control_status);
 function updateAgent(id, fields) {
@@ -1266,9 +1268,11 @@ async function sendAgent($, id) {
   let refreshActivity = false;
   const selected = state.agents.find((agent) => idOf(agent) === id);
   if (!selected || control.sending || control.stopping || selected.user_control_status === 'stopping' || (!message.trim() && !attachments.length)) return;
-  const choice = deliveryChoice(selected);
-  const route = choice === 'continue' && control.privateTask ? { private_task: true }
-    : choice === 'report' && control.reportFinal ? { report_to_parent: true } : {};
+  const choice = deliveryChoice(selected, control);
+  const route = choice.locked ? {} : { report_to_parent: choice.checked };
+  if (active(selected) && selected.turn_id) route.expected_turn_id = selected.turn_id;
+  else if (!active(selected) && !choice.locked) route.expected_turn_id = null;
+  const generation = state.generation;
   const page = pageFor(id); cancelNavigation(page); page.scrollGeneration++;
   control.sending = true; control.mutationEpoch++; control.sendResult = '发送中…'; await invalidate($);
   try {
@@ -1280,12 +1284,21 @@ async function sendAgent($, id) {
       control.sendResult = '发送结果未确认。请查看同一代理的活动后再试。草稿已保留。';
     } else if (result.agent_id === id && typeof result.status === 'string') {
       refreshActivity = true; control.sendResult = '';
-      control.privateTask = false; control.reportFinal = false;
+      delete control.reportDraft;
       if (control.draft === message) { control.draft = ''; control.inputVersion++; }
       if (control.attachmentVersion === attachmentVersion) { control.attachments = []; control.attachmentVersion++; }
       if (state.controls.get(id) === control && control.stopEpoch === stopEpoch) {
         const { status, ...fields } = result;
         updateAgent(id, status === 'steered' ? fields : result);
+        const confirmed = result.delivery === 'started' && !['failed', 'interrupted', 'unknown'].includes(status)
+          || result.delivery === 'steered' && result.report_changed;
+        if (confirmed && state.opened && state.selected === id && generation === state.generation) {
+          const notice = result.final_reply_to_parent === false ? '本轮回复不会发给 Claude'
+            : result.final_reply_to_parent === true && result.report_changed ? '已改为将本轮回复发给 Claude' : '';
+          if (notice) {
+            try { await $.ui.toast(notice, { timeoutMs: 1600 }); } catch { /* A toast cannot change a confirmed send. */ }
+          }
+        }
       }
     } else control.sendResult = '发送状态未知，请查看活动后再试。';
   } catch (error) { control.sendResult = `发送状态未知：${safe(error?.message || error).slice(0, 600)}。请查看活动后再试，草稿已保留。`; }
@@ -1445,9 +1458,9 @@ async function chooseAttachments($, id, source = 'file') {
         dirty ||= entriesChanged;
       }
       if (appended && page.followTail) page.windowAnchor = null;
-      if (entriesChanged && hadRevision && !state.opening && page.followTail && !page.nativeFollowing && !page.navigating && !page.scroller?.pending && !page.windowAnchor && page.afterSendGeneration === undefined && !state.imagePreview) {
-        // Install the tail request before the changed tree can emit layout
-        // scroll events. One invalidation paints both content and its request.
+      if (entriesChanged && hadRevision && !state.opening && page.followTail && !page.navigating && !page.scroller?.pending && !page.windowAnchor && page.afterSendGeneration === undefined && !state.imagePreview) {
+        // A successful end move doesn't guarantee the host will keep following
+        // the next tree. Paint each accepted live change with its tail request.
         await requestTail($, id);
       } else if (dirty) await invalidate($);
       const selected = state.agents.find((agent) => idOf(agent) === id);
@@ -1879,9 +1892,18 @@ export function registerUI(on) {
     }
     const atBottom = atPaneBottom(e.offset, e.contentRows, e.bodyRows, page?.surface);
     const tail = page?.tailRequest;
+    const end = desktop ? paneEnd(e) : null;
+    // Shortening the pane can move the scrollbar backward at its lower limit.
+    // Preserve a real upward move even a row above that new limit.
+    const clampedToEnd = desktop && page.followTail && !page.windowAnchor && direction < 0 && oldGeometry &&
+      end < paneEnd(oldGeometry) && e.offset === end && viewportOffset >= end &&
+      atPaneBottom(viewportOffset, oldGeometry.contentRows, oldGeometry.bodyRows, 'desktop') && Math.abs(originOffset - viewportOffset) <= 2;
     if (desktop && page.nativeFollowing && !page.windowAnchor) {
-      const end = paneEnd(e);
-      if (direction >= 0) return next({ ...e, offset: end });
+      if (direction >= 0 || clampedToEnd) {
+        page.scrollGeometry = geometry;
+        state.scroll.set(id, end);
+        return next({ ...e, offset: end });
+      }
       // A queued wheel from the replaced window can arrive just after the
       // jump. Forgive one mismatched start while that packet can be in flight.
       const justJumped = now - page.jumpSettledAt < 150;
@@ -1902,11 +1924,12 @@ export function registerUI(on) {
     const view = page && drawnWindow(page);
     const newest = reachesTail(page, view);
     const grew = oldGeometry && e.contentRows - e.bodyRows > oldGeometry.contentRows - oldGeometry.bodyRows;
-    if (page && !page.scroller?.pending && (e.by === 0 || page.followTail && tail && !page.windowAnchor && newest && direction > 0)) {
+    if (page && !page.scroller?.pending && (e.by === 0 || clampedToEnd || page.followTail && tail && !page.windowAnchor && newest && direction > 0)) {
       // A mounted Markdown leaf can grow after the first placement and before
       // any new message arrives. One request covers repeated resize reports.
       if (page.followTail && grew && !atBottom && state.opened &&
           !tail && !page.navigating && !page.navigationRequest && !page.windowAnchor) void requestTail($, id);
+      if (clampedToEnd) state.scroll.set(id, e.offset);
       return next(e);
     }
     const controller = page && scrollController($, id, page);
@@ -2698,30 +2721,22 @@ function renderPane($, e, next) {
       disclosure(`attachment_${id}_${index}`, `${safe(attachmentName(path, index))} ×`, () => { control.attachments = control.attachments.filter((_, i) => i !== index); control.attachmentVersion++; return invalidate($); }), Box({ position: 'absolute', top: -2, left: 0, width: 40, display: 'none', hover: { display: 'flex' }, children: [Text({ size: 'caption', inverse: true, children: [safe(displayLabel(path.split(/[\\/]/).at(-1) || path))] })] })] })) }));
     if (control.pathEntry) composer.push(Input({ key: `attachment_path_${id}_${control.attachmentVersion}`, label: '文件路径', placeholder: '输入文件的绝对路径', submitLabel: '添加', onSubmit: (path) => { addAttachments(control, [path]); control.pathEntry = false; return invalidate($); } }));
     if (control.attachmentNotice) composer.push(caption(`codex_attachment_notice_${id}`, control.attachmentNotice));
-    if (selected.final_report_pending) composer.push(caption(`codex_report_pending_${id}`, '本轮最终回复将发给 Claude'));
-    const choice = deliveryChoice(selected);
-    if (choice) {
-      const field = choice === 'continue' ? 'privateTask' : 'reportFinal';
-      const checked = !!control[field];
-      const option = (key, label, value) => {
-        const select = () => {
-          if (control.sending || state.selected !== id || state.generation !== generation || deliveryChoice(state.agents.find(agent => idOf(agent) === id)) !== choice) return;
-          if (!!control[field] !== checked || checked === value) return;
-          control[field] = value;
-          return invalidate($);
-        };
-        control.navigationActions.set(key, select);
-        return Button({ key, plain: true, label, onPress: select });
+    const choice = deliveryChoice(selected, control);
+    const choiceKey = `codex_delivery_choice_${id}`;
+    const choiceLabel = `${choice.checked ? '☑' : '☐'} 本轮回复发给 Claude`;
+    if (choice.locked || control.sending) composer.push(caption(choiceKey, choiceLabel));
+    else {
+      const toggle = () => {
+        if (control.sending || state.selected !== id || state.generation !== generation) return;
+        const agent = state.agents.find(item => idOf(item) === id);
+        if (!agent) return;
+        const current = deliveryChoice(agent, control);
+        if (current.locked || current.scope !== choice.scope || current.checked !== choice.checked) return;
+        control.reportDraft = { scope: choice.scope, checked: !choice.checked };
+        return invalidate($);
       };
-      if (choice === 'continue') {
-        composer.push(Box({ key: `codex_send_mode_${id}`, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 'sm', children: [
-          caption(`codex_send_mode_label_${id}`, '下条消息'),
-          option(`codex_resume_task_${id}`, `${checked ? '○' : '●'} 继续任务，结果发给 Claude`, false),
-          option(`codex_ask_separately_${id}`, `${checked ? '●' : '○'} 单独问 Codex`, true),
-        ] }));
-      } else {
-        composer.push(option(`codex_delivery_choice_${id}`, `${checked ? '☑' : '☐'} 把本轮最终回复发给 Claude`, !checked));
-      }
+      control.navigationActions.set(choiceKey, toggle);
+      composer.push(Button({ key: choiceKey, plain: true, label: choiceLabel, onPress: toggle }));
     }
     composer.push(Box({ key: `codex_input_${id}`, flexDirection: 'column', width: '100%', alignItems: 'stretch', children: [Input({ key: `codex_message_${id}_${control.inputVersion}`, placeholder: '给代理发送消息', value: control.draft, rows: 3, ...(e.surface === 'desktop' ? {} : { submitLabel: '发送' }), onInput: control.actions.input, onSubmit: control.actions.submit })] }));
     const permission = ({ 'full-access': '完全访问', 'auto-review': '自动审查', ask: '需要批准' })[selected?.permissions_mode];
@@ -2746,7 +2761,8 @@ function renderPane($, e, next) {
     const historyEnd = Box({ key: `codex_history_end_${id}`, height: 1, children: [] });
     const timeline = rows => Box({ key: `codex_timeline_${id}`, flexDirection: 'column', rowGap: e.surface === 'desktop' ? 1 : 'md', minWidth: 0, ...(fillPane ? { flexGrow: 1 } : {}), children: rows });
     const exposure = page.bandExposure;
-    const navigationProps = { token: page.navigationRequest?.ready ? page.navigationRequest.token : 0, attempt: page.navigationRequest?.attempt || 0, tailToken: page.tailRequest?.token || 0,
+    const navigationProps = { token: page.navigationRequest?.ready ? page.navigationRequest.token : 0, attempt: page.navigationRequest?.attempt || 0,
+      tailToken: page.tailRequest?.token || 0, tailAttempt: page.tailRequest?.attempt || 0,
       exposure: exposure ? `${exposure.token}/${exposure.attempt}` : '' };
     const tailMarker = Box({ position: 'absolute', bottom: 0, left: 0, width: 1, height: 0, overflow: 'hidden', children: [Button({ key: tailKey(id, page.tailMarkerToken), plain: true, label: '·', onPress: () => {} })] });
     const jumpNode = jumpControl('viewport');

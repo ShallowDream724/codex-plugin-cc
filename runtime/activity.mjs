@@ -370,7 +370,7 @@ export class ActivityStore {
   summary(a) { return { id: a.id, agent_id: a.id, name: (typeof a.name === 'string' && a.name.trim() ? a.name : a.threadName), status: a.status, activity: a.activity,
     created_at_ms: a.createdAtMs ?? null, last_activity_at_ms: a.lastActivityAtMs ?? null,
     model: a.model, reasoning_effort: a.effort, context_source: a.contextSource ?? 'unknown',
-    turn_origin: a.turnOrigin ?? 'parent', parent_notification: parentNotificationCapability(a), final_report_pending: parentReportPending(a),
+    turn_id: a.turnId ?? null, turn_origin: a.turnOrigin ?? 'parent', parent_notification: parentNotificationCapability(a), final_report_pending: parentReportPending(a),
     permissions_mode: this.controller.settings?.permissionsMode ?? null,
     context_used_tokens: Number.isSafeInteger(a.tokenUsage?.last?.totalTokens) && a.tokenUsage.last.totalTokens >= 0 ? a.tokenUsage.last.totalTokens : null,
     context_limit_tokens: Number.isSafeInteger(a.tokenUsage?.modelContextWindow) && a.tokenUsage.modelContextWindow > 0 ? a.tokenUsage.modelContextWindow : null,

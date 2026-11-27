@@ -62,15 +62,25 @@ test('desktop Enter submits without a native button and the footer control route
   closeUI();
 });
 
-test('composer routes an interrupted Claude task and an explicit final report independently', async t => {
-  const hooks = [], sends = [];
-  const agent = { agent_id: 'a', status: 'interrupted', parent_continuation_pending: true, parent_notification: { status: 'unavailable' } };
-  const $ = { ui: { resolve: () => Object.fromEntries(['Box', 'Text', 'Button', 'Input', 'Markdown'].map(type => [type, props => ({ type, props })])), invalidate() {}, open: async () => ({ isPlaced: true }), scroll: async () => ({}) }, clock: { every: () => ({ cancel() {} }) } };
+test('the final reply checkbox applies only after a confirmed send and respects Claude-owned turns', async t => {
+  const hooks = [], sends = [], notices = [];
+  const agent = { agent_id: 'a', status: 'interrupted', turn_id: null, parent_continuation_pending: true, parent_notification: { status: 'available' } };
+  let unconfirmed = false;
+  const $ = { ui: { resolve: () => Object.fromEntries(['Box', 'Text', 'Button', 'Input', 'Markdown'].map(type => [type, props => ({ type, props })])), invalidate() {}, open: async () => ({ isPlaced: true }), scroll: async () => ({}), toast: text => notices.push(text) }, clock: { every: () => ({ cancel() {} }) } };
   connect($, async (_$, op, args) => {
     if (op === 'ui_list') return { agents: [agent] };
     if (op === 'ui_revision') return { revision: 1, agent, entries: [] };
     if (op === 'ui_history') return { entries: [], next_cursor: null };
-    if (op === 'ui_send') { sends.push(args); return { agent_id: 'a', status: 'completed' }; }
+    if (op === 'ui_send') {
+      sends.push(args);
+      if (unconfirmed) return { agent_id: 'a', status: 'steer_unconfirmed', delivery: 'steer_unconfirmed' };
+      const starting = !agent.turn_id;
+      if (starting) Object.assign(agent, { status: 'running', turn_origin: 'user', turn_id: 'run', final_report_pending: false });
+      const wasShared = agent.final_report_pending;
+      if (agent.turn_origin === 'user') agent.final_report_pending = args.report_to_parent;
+      return { ...agent, status: starting ? 'running' : 'steered', delivery: starting ? 'started' : 'steered',
+        report_changed: !starting && wasShared !== agent.final_report_pending, final_reply_to_parent: agent.turn_origin === 'parent' || agent.final_report_pending };
+    }
     return {};
   });
   closeUI(); t.after(closeUI);
@@ -87,33 +97,45 @@ test('composer routes an interrupted Claude task and an explicit final report in
     await button.props.onPress(e);
   };
   const send = async text => (await draw()).find(node => node.type === 'Input').props.onSubmit(text);
-  const resume = 'codex_resume_task_a', separate = 'codex_ask_separately_a';
-  assert.equal((await option(resume)).props.label, '● 继续任务，结果发给 Claude');
-  assert.equal((await option(separate)).props.label, '○ 单独问 Codex');
-  await press(await option(separate));
-  await press(await option(separate));
-  assert.equal((await option(separate)).props.label, '● 单独问 Codex');
-  assert.equal((await option(resume)).props.label, '○ 继续任务，结果发给 Claude');
-  await press(await option(resume));
-  assert.equal(sends.length, 0);
+  assert.equal((await option()).props.label, '☑ 本轮回复发给 Claude');
   await send('继续');
-  assert.deepEqual(sends.pop(), { target: 'a', message: '继续' });
-  await press(await option(separate));
-  await send('另外问一句');
-  assert.deepEqual(sends.pop(), { target: 'a', message: '另外问一句', private_task: true });
-  assert.equal((await option(resume)).props.label, '● 继续任务，结果发给 Claude');
-  agent.parent_continuation_pending = false;
+  assert.deepEqual(sends.pop(), { target: 'a', message: '继续', report_to_parent: true, expected_turn_id: null });
+  assert.deepEqual(notices, []);
+
+  await press(await option());
+  assert.equal((await option()).props.label, '☐ 本轮回复发给 Claude');
+  assert.equal(sends.length, 0);
+  assert.equal(agent.final_report_pending, true);
+  unconfirmed = true;
+  await send('先给我看');
+  assert.deepEqual(notices, []);
+  assert.equal(agent.final_report_pending, true);
+  assert.equal((await option()).props.label, '☐ 本轮回复发给 Claude');
+  unconfirmed = false;
+  await send('先给我看');
+  assert.deepEqual(sends.at(-1), { target: 'a', message: '先给我看', report_to_parent: false, expected_turn_id: 'run' });
+  await send('再补一个数据');
+  assert.deepEqual(notices.splice(0), ['本轮回复不会发给 Claude']);
+  await press(await option());
+  await send('可以发了');
+  assert.deepEqual(notices.splice(0), ['已改为将本轮回复发给 Claude']);
+
+  const oldButton = await option();
+  Object.assign(agent, { turn_origin: 'parent', final_report_pending: false });
   await observeUI($, { agents: [agent] });
+  await oldButton.props.onPress();
+  assert.equal((await option()).type, 'Text');
+  assert.deepEqual((await option()).props.children, ['☑ 本轮回复发给 Claude']);
+  await send('补充给 Codex');
+  assert.deepEqual(sends.at(-1), { target: 'a', message: '补充给 Codex', expected_turn_id: 'run' });
+  assert.deepEqual(notices, []);
+
+  Object.assign(agent, { status: 'completed', turn_id: null, parent_continuation_pending: false });
+  await observeUI($, { agents: [agent] });
+  assert.equal((await option()).props.label, '☐ 本轮回复发给 Claude');
   await send('仅给我看');
-  assert.deepEqual(sends.pop(), { target: 'a', message: '仅给我看' });
-  await press(await option());
-  assert.match((await option()).props.label, /^☑/);
-  await press(await option());
-  assert.match((await option()).props.label, /^☐/);
-  await press(await option());
-  await send('整理后汇报');
-  assert.deepEqual(sends.pop(), { target: 'a', message: '整理后汇报', report_to_parent: true });
-  assert.match((await option()).props.label, /^☐/);
+  assert.deepEqual(sends.at(-1), { target: 'a', message: '仅给我看', report_to_parent: false, expected_turn_id: null });
+  assert.deepEqual(notices, ['本轮回复不会发给 Claude']);
 });
 
 test('mixed rich text keeps native Markdown structure and fenced language labels intact', async (t) => {

@@ -17,13 +17,14 @@ const waitFor = async predicate => {
   assert.fail('the expected native frame did not appear');
 };
 
-async function setup({ live = [], history = () => ({ entries: [], next_cursor: null }), revision = () => ({ revision: 1, entries: live }), onMeasurement = async () => {}, onProbeReply = () => {}, onRender = () => {}, commitScroll = () => ({}), prefixGrowth = () => 0, measureOffset = (_, offset) => offset, autoPost = true, shortViewport = false, nativeContentRows, messageRows = () => 1, vectorControls = false, bodyColumns, agents = [{ agent_id: 'a', status: 'completed' }] } = {}) {
+async function setup({ live = [], history = () => ({ entries: [], next_cursor: null }), revision = () => ({ revision: 1, entries: live }), onMeasurement = async () => {}, onProbeReply = () => {}, onRender = () => {}, commitScroll = () => ({}), prefixGrowth = () => 0, measureOffset = (_, offset) => offset, autoPost = true, acceptSurfacePost = () => true, shortViewport = false, nativeContentRows, messageRows = () => 1, vectorControls = false, bodyColumns, agents = [{ agent_id: 'a', status: 'completed' }] } = {}) {
   closeUI();
   const hooks = [], scrolls = [], samples = [], calls = [], timers = [];
   let painted = [], nativePainted = [], offset = 0, drawQueued = false, closed = false, constructed = 0, maxConstructed = 0, invalidations = 0;
   const rows = tree => typeof nativeContentRows === 'function' ? nativeContentRows(tree) : nativeContentRows ?? Math.max(20, tree.filter(n => n.type === 'Markdown').length + 10);
   const surfacePending = new Set();
   const surface = { state: 0, setState(value) { this.state = value; }, elements: { Box: props => props }, post(data) {
+    if (!acceptSurfacePost(data)) return;
     const task = new Promise(resolve => setImmediate(resolve)).then(() => { if (!closed) return host.surface(() => host.dispatch('ui.message', { element: 'codex_navigation_sync_a', data })); });
     surfacePending.add(task); task.finally(() => surfacePending.delete(task));
   } };
@@ -103,7 +104,7 @@ async function setup({ live = [], history = () => ({ entries: [], next_cursor: n
   };
   const waitNavigation = async () => { await pause(300); while (surfacePending.size) await Promise.all([...surfacePending]); };
   const visitEdge = async direction => { wheel(-direction, 5); await pause(200); wheel(direction); await waitNavigation(); };
-  return { $, draw, wheel, nativeMove, visitEdge, calls, scrolls, samples, tick: () => timers[0](), waitNavigation, open: id => openAgent($, id), press: key => host.dispatch('ui.press', { requestId: 'codex_subagent_activity', element: key }), resetConstructed: () => { maxConstructed = 0; }, get maxConstructed() { return maxConstructed; }, get invalidations() { return invalidations; }, host, get offset() { return offset; }, get painted() { return painted; }, close: () => { closed = true; closeUI(); } };
+  return { $, draw, wheel, nativeMove, visitEdge, calls, scrolls, samples, tick: () => host.callback(timers[0]), waitNavigation, open: id => openAgent($, id), press: key => host.dispatch('ui.press', { requestId: 'codex_subagent_activity', element: key }), resetConstructed: () => { maxConstructed = 0; }, get maxConstructed() { return maxConstructed; }, get invalidations() { return invalidations; }, host, get offset() { return offset; }, get painted() { return painted; }, close: () => { closed = true; closeUI(); } };
 }
 const messages = h => h.painted.filter(n => n.type === 'Markdown').map(n => n.props.text);
 const hasMessage = (h, prefix) => h.painted.some(n => n.type === 'Markdown' && n.props.text?.startsWith(prefix) || n.type === 'Text' && n.props.key?.startsWith('message_') && n.props.children?.some(value => typeof value === 'string' && value.startsWith(prefix)));
@@ -646,6 +647,70 @@ test('a later upward move releases native following even when the reported row g
   assert.equal(layout.offset, contentRows - bodyRows, 'layout growth retains end-following');
   const upward = await report(previousEnd - 3, -3);
   assert.equal(upward.offset, previousEnd - 3, 'a later real upward move must escape following despite a mismatched starting row');
+});
+
+test('desktop renews end placement as live content changes and only while the reader follows', async t => {
+  const saved = longEntries();
+  let current = entry(100), revision = 1, contentRows = 120;
+  let dropTail = false;
+  const tailPosts = [];
+  const h = await setup({
+    agents: [{ agent_id: 'a', status: 'running' }], bodyColumns: 82, nativeContentRows: () => contentRows,
+    revision: ({ revision: seen }) => ({ revision, ...(seen !== revision ? { entries: [current] } : {}) }),
+    history: () => ({ entries: saved, next_cursor: null }),
+    acceptSurfacePost(data) {
+      if (data.action !== 'tail') return true;
+      tailPosts.push(data.token);
+      return !dropTail;
+    },
+  });
+  t.after(h.close);
+  assert.ok(h.painted.some(node => node.props.key?.startsWith('codex_history_band_')), 'the live desktop pane renders measured history bands');
+  assert.equal(h.offset, 110);
+
+  const publish = async (text, rows) => {
+    current = { ...current, data: { text } }; revision++; contentRows = rows;
+    await h.tick(); await h.waitNavigation();
+    assert.ok(hasMessage(h, text), 'the subscribed pane paints the live update');
+  };
+  const countEnd = () => h.samples.filter(sample => sample.args.to === 'end' && !sample.deny).length;
+
+  let placements = countEnd();
+  await publish('live continuation', 154);
+  // The host can leave the DOM offset unchanged while delivering a new tree.
+  assert.equal(h.offset, 144, 'a successful initial end move is not evidence of continued host following');
+  assert.equal(countEnd(), ++placements);
+  await h.tick(); await h.waitNavigation();
+  assert.equal(countEnd(), placements, 'an unchanged poll does not place the viewport again');
+
+  contentRows = 130;
+  await h.nativeMove(0);
+  assert.equal(h.offset, 120, 'a shorter layout clamps the old physical position to its new bottom');
+  await publish('live continuation after the layout shrank', 148);
+  assert.equal(h.offset, 138, 'layout clamping while pinned does not stop following');
+  assert.equal(countEnd(), ++placements);
+
+  await h.nativeMove(-1);
+  await publish('live continuation while reading', 174);
+  assert.equal(h.offset, 137, 'the first upward row immediately releases following');
+  assert.equal(countEnd(), placements);
+
+  await h.nativeMove(1000); await h.waitNavigation();
+  assert.equal(h.offset, 164);
+  placements = countEnd();
+  await publish('live continuation after scrolling down', 190);
+  assert.equal(h.offset, 180);
+  assert.equal(countEnd(), ++placements, 'a downward move to the newest end restores following');
+
+  dropTail = true;
+  await publish('live continuation with lost paint confirmation', 200);
+  const unacknowledged = tailPosts.at(-1);
+  assert.equal(countEnd(), placements);
+  dropTail = false;
+  await publish('live continuation after lost paint confirmation', 210);
+  assert.deepEqual(tailPosts.slice(-2), [unacknowledged, unacknowledged]);
+  assert.equal(h.offset, 200, 'the next real update retries the same pending placement');
+  assert.equal(countEnd(), placements + 1);
 });
 
 test('an upward move from the measured viewport cancels an in-flight jump to latest', async t => {

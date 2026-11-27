@@ -1,6 +1,6 @@
 # Claude 会收到什么
 
-rc.30 的代理摘要通过 `parent_notification.status` 区分主动汇报工具可用（`available`）、不可用（`unavailable`）和原线程登记信息尚未核实（`unknown`）。用户在侧栏为某一轮选中“把本轮最终回复发给 Claude”后，`final_report_pending` 表示该轮将在成功时交付最终回复。接管无此工具的原生线程时，限制说明为 `This Codex thread was created without the plugin’s notify_parent tool. Codex cannot add it when resuming a thread. Use the sidebar option to share the final reply with Claude.`，即“该线程创建时未登记此工具，恢复线程时无法补加，可在侧栏选择转交最终回复”。
+代理摘要通过 `parent_notification.status` 区分主动汇报工具可用（`available`）、不可用（`unavailable`）和原线程登记信息尚未核实（`unknown`）。用户勾选“本轮回复发给 Claude”并成功发送消息后，`final_report_pending` 表示该用户轮将在成功时交付最终回复。接管无主动汇报工具的原生线程时，限制说明为 `This Codex thread was created without the plugin’s notify_parent tool. Codex cannot add it when resuming a thread. Use the sidebar option to share the final reply with Claude.`，即“该线程创建时未登记此工具，恢复线程时无法补加，可在侧栏选择转交最终回复”。
 
 日常调用从[工具说明](#tools)和[调度 Skill](#skill)看起。模型或线程续接失败时，直接看[模型故障](#models)或[其他报错](#errors)。[工具结果与通知](#results)列出 Codex 在什么时候把什么内容交给 Claude。
 

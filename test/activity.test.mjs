@@ -413,6 +413,11 @@ test('reopened historical inputs recover their sender from the exact session, tu
   await add('followup_task', 'later');
   texts.push('later');
   assert.equal((await store.history({ target: 'a' })).entries.at(-1).data.message_origin, 'parent');
+  await add('ui_send', 'cancel report with a supplement', {}, { report_to_parent: false, expected_turn_id: 'turn' });
+  texts.push('cancel report with a supplement');
+  const supplement = (await store.history({ target: 'a' })).entries.at(-1);
+  assert.equal(supplement.data.message_origin, 'user');
+  assert.equal(supplement.turn_input, 'steer');
 });
 
 test('history renders through a temporarily unavailable receipt directory and retries the index', async t => {

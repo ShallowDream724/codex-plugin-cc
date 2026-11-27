@@ -10,6 +10,7 @@ for (const count of [0, 1, 120]) {
     on('session.cwd', () => ({ value: 'C:/offline-pane-test' }));
 
     const agent = { agent_id: 'history-agent', name: 'History agent', status: 'completed' };
+    const sends = [];
     const entries = Array.from({ length: count }, (_, index) => ({
       id: `message-${index}`,
       turn_id: `turn-${index}`,
@@ -17,7 +18,11 @@ for (const count of [0, 1, 120]) {
       data: { text: `Saved message ${index + 1}\n\n${'paragraph section '.repeat(22).trimEnd()}` },
     }));
     on('process.run', (_$, event) => {
-      const { operation } = JSON.parse(event.init.stdin);
+      const { operation, args } = JSON.parse(event.init.stdin);
+      if (operation === 'ui_send') {
+        sends.push(args);
+        return { value: { exitCode: 0, stdout: JSON.stringify({ ...agent, delivery: 'started', final_reply_to_parent: true }), stderr: '' } };
+      }
       const response = operation === 'ui_list' ? { agents: [agent] } :
         operation === 'ui_history' ? { revision: 1, entries, next_cursor: count > 1 ? 'older' : null } :
         { revision: 1, entries: [], next_cursor: null };
@@ -47,6 +52,16 @@ for (const count of [0, 1, 120]) {
       const sensors = clients.filter(node => node.key?.startsWith(`codex_band_part_${agent.agent_id}_`));
       if (count > 1) expect(sensors.length).toBeGreaterThan(1);
       else expect(sensors).toHaveLength(0);
+      if (!count) {
+        const key = `codex_delivery_choice_${agent.agent_id}`;
+        const checkbox = async () => (await pane.findAll({ type: 'Button' })).find(button => button.key === key);
+        expect((await checkbox())?.props.label).toBe('☐ 本轮回复发给 Claude');
+        expect(await pane.press({ key })).toEqual({ element: key });
+        expect((await checkbox())?.props.label).toBe('☑ 本轮回复发给 Claude');
+        expect(sends).toHaveLength(0);
+        await pane.input({ key: composerKey, text: '整理后发给 Claude', kind: 'submit' });
+        expect(sends).toEqual([{ target: agent.agent_id, message: '整理后发给 Claude', expected_turn_id: null, report_to_parent: true }]);
+      }
     } finally {
       await pane.unmount();
     }

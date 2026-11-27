@@ -315,7 +315,10 @@ test('selecting parent reporting shares only the marked private turn’s final a
   await controller.ackEvents(controller.nextSeq - 1);
   const report = await controller.dispatch('ui_send', { target: agent.id, message: 'Private report prompt', report_to_parent: true });
   assert.equal(report.turn_origin, 'user');
+  assert.equal(report.final_reply_to_parent, true);
+  assert.equal(report.report_changed, false);
   assert.equal(report.final_report_pending, true);
+  assert.equal(activity.list().agents[0].turn_id, report.turn_id);
   assert.equal(activity.list().agents[0].final_report_pending, true);
   client.ask('duplicate', 'item/tool/call', { threadId: agent.thread_id, turnId: report.turn_id, tool: 'notify_parent', arguments: { message: 'Do not send twice' } });
   client.note('item/completed', { threadId: agent.thread_id, turnId: report.turn_id, item: { type: 'agentMessage', phase: 'commentary', text: 'Private commentary' } });
@@ -353,6 +356,81 @@ test('steering a private turn with parent reporting requires acknowledgement for
     }
     assert.deepEqual(controller.eventsAfter().map(e => e.result), crossesCompletion ? [] : ['Final report after steer']);
   }
+});
+
+test('a confirmed sidebar supplement can cancel or restore an active user turn’s final report', async t => {
+  const { client, controller, spawn } = await setup(t); const agent = await spawn();
+  client.complete(); await controller.ackEvents(controller.nextSeq - 1);
+  const { turn_id: turnId } = await controller.dispatch('ui_send', { target: agent.id, message: 'Start a report', report_to_parent: true });
+  const supplement = report => controller.dispatch('ui_send', {
+    target: agent.id, message: 'User supplement', expected_turn_id: turnId, report_to_parent: report,
+  });
+  client.handler = method => { if (method === 'turn/steer') throw Object.assign(new Error('Steer rejected'), { code: -32602 }); };
+  await assert.rejects(supplement(false), /Steer rejected/);
+  assert.equal(controller.view(controller.find(agent.id)).final_report_pending, true);
+  client.handler = method => method === 'turn/steer' ? { turnId: 'different-turn' } : undefined;
+  assert.equal((await supplement(false)).status, 'steer_unconfirmed');
+  assert.equal(controller.view(controller.find(agent.id)).final_report_pending, true);
+  client.handler = (method, { expectedTurnId }) => method === 'turn/steer' ? { turnId: expectedTurnId } : undefined;
+  const outcomes = [];
+  for (const report of [undefined, false, false, true, false]) {
+    const result = await supplement(report);
+    outcomes.push([result.final_reply_to_parent, result.report_changed, result.final_report_pending]);
+  }
+  assert.deepEqual(outcomes, [[true, false, true], [false, true, false], [false, false, false], [true, true, true], [false, true, false]]);
+  client.note('turn/completed', { threadId: agent.thread_id, turn: { id: turnId, status: 'completed', items: [
+    { type: 'agentMessage', phase: 'final_answer', text: 'Cancelled final' },
+  ] } });
+  assert.deepEqual(controller.eventsAfter(), []);
+});
+
+test('late cancellation cannot retract a published report or steer a newer round', async t => {
+  const { client, controller, spawn } = await setup(t); const agent = await spawn();
+  client.complete(); await controller.ackEvents(controller.nextSeq - 1);
+  const { turn_id: turnId } = await controller.dispatch('ui_send', { target: agent.id, message: 'Start a report', report_to_parent: true });
+  let accept;
+  client.handler = method => method === 'turn/steer' ? new Promise(resolve => { accept = resolve; }) : undefined;
+  const args = { target: agent.id, message: 'Keep private', expected_turn_id: turnId, report_to_parent: false };
+  const pending = controller.dispatch('ui_send', args);
+  await tick();
+  client.note('turn/completed', { threadId: agent.thread_id, turn: { id: turnId, status: 'completed', items: [
+    { type: 'agentMessage', phase: 'final_answer', text: 'Already queued' },
+  ] } });
+  accept({ turnId });
+  assert.equal((await pending).status, 'steer_unconfirmed');
+  await controller.dispatch('ui_send', { target: agent.id, message: 'Another question', report_to_parent: true });
+  await assert.rejects(controller.dispatch('ui_send', args), /selected turn ended or changed/);
+  assert.equal(client.calls.filter(call => call.method === 'turn/steer').length, 1);
+  assert.equal(controller.view(controller.find(agent.id)).final_report_pending, true);
+  assert.deepEqual(controller.eventsAfter().map(event => event.result), ['Already queued']);
+});
+
+test('a sidebar message prepared for an idle agent cannot steer an active Claude task', async t => {
+  const { client, controller, spawn } = await setup(t); const agent = await spawn();
+  const send = () => controller.dispatch('ui_send', { target: agent.id, message: 'Private question', expected_turn_id: null, report_to_parent: false });
+  await assert.rejects(send(), /agent started another turn/);
+  assert.equal(client.calls.filter(call => call.method === 'turn/steer').length, 0);
+  client.complete(agent.thread_id, agent.turn_id);
+  const started = await send();
+  assert.deepEqual([started.delivery, started.turn_origin, started.final_reply_to_parent], ['started', 'user', false]);
+});
+
+test('Claude keeps final delivery and notify_parent after taking over a marked user turn', async t => {
+  const { client, controller, spawn } = await setup(t); const agent = await spawn();
+  client.complete(); await controller.ackEvents(controller.nextSeq - 1);
+  const { turn_id: turnId } = await controller.dispatch('ui_send', { target: agent.id, message: 'Start a report', report_to_parent: true });
+  client.handler = (method, { expectedTurnId }) => method === 'turn/steer' ? { turnId: expectedTurnId } : undefined;
+  await controller.dispatch('followup_task', { target: agent.id, message: 'Claude assignment' });
+  for (const report of [false, true]) {
+    const result = await controller.dispatch('ui_send', { target: agent.id, message: 'Supplement', expected_turn_id: turnId, report_to_parent: report });
+    assert.deepEqual([result.turn_origin, result.final_reply_to_parent, result.report_changed, result.final_report_pending], ['parent', true, false, false]);
+  }
+  client.ask('assignment-update', 'item/tool/call', { threadId: agent.thread_id, turnId, tool: 'notify_parent', arguments: { message: 'Claude assignment update' } });
+  await tick();
+  assert.equal(client.replies.find(reply => reply.id === 'assignment-update')?.result.success, true);
+  client.note('item/completed', { threadId: agent.thread_id, turnId, item: { type: 'agentMessage', phase: 'final_answer', text: 'Claude final' } });
+  client.complete(agent.thread_id, turnId);
+  assert.deepEqual(controller.eventsAfter().map(event => event.message ?? event.result), ['Claude assignment update', 'Claude final']);
 });
 
 test('private native failure details stay in the local snapshot rather than parent status', async t => {
@@ -738,12 +816,46 @@ test('user pause persists across restart and prevents Claude from resuming', asy
   await controller.dispatch('ui_interrupt', { target: agent.id });
   client.complete(agent.thread_id, agent.turn_id, 'interrupted');
   await controller.persist();
+  // A paused parent task saved by an older controller could lack this marker.
+  const saved = JSON.parse(await readFile(statePath, 'utf8'));
+  saved.agents[0].parentContinuationPending = false;
+  await writeFile(statePath, JSON.stringify(saved));
   const second = new AgentController({ client: new MockClient(), statePath, nativeRoleResolver: async () => undefined });
   await second.init(); t.after(() => second.close());
   assert.equal(second.view(second.find(agent.id)).user_paused, true);
+  assert.equal(second.find(agent.id).parentContinuationPending, true);
   await assert.rejects(second.dispatch('send_message', { target: agent.id, message: 'continue' }), /paused by the user/);
-  await second.dispatch('ui_send', { target: agent.id, message: 'proceed' });
+  const legacyResume = await second.dispatch('ui_send', { target: agent.id, message: 'proceed' });
+  assert.equal(legacyResume.turn_origin, 'parent');
   assert.equal(second.view(second.find(agent.id)).user_paused, false);
+});
+
+test('a paused Claude assignment stays pending through private and interrupted resumptions until a final is shared', async t => {
+  const { client, controller, spawn } = await setup(t); const agent = await spawn();
+  const activity = ActivityStore.attach(client, controller); t.after(() => activity.close());
+  const summary = () => activity.list().agents[0];
+  const complete = (turnId, text) => client.note('turn/completed', { threadId: agent.thread_id, turn: {
+    id: turnId, status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text }],
+  } });
+  const pause = async turnId => {
+    await controller.dispatch('ui_interrupt', { target: agent.id });
+    client.complete(agent.thread_id, turnId, 'interrupted');
+    assert.equal(summary().user_paused, true);
+    assert.equal(summary().parent_continuation_pending, true);
+  };
+  const resume = report => controller.dispatch('ui_send', { target: agent.id, message: 'Continue', report_to_parent: report });
+  await pause(agent.turn_id);
+  const privateTurn = await resume(false);
+  assert.deepEqual([privateTurn.turn_origin, privateTurn.final_reply_to_parent, privateTurn.user_paused], ['user', false, false]);
+  complete(privateTurn.turn_id, 'Private continuation');
+  assert.equal(summary().parent_continuation_pending, true);
+  const interruptedTurn = await resume(true);
+  assert.equal(interruptedTurn.final_reply_to_parent, true);
+  await pause(interruptedTurn.turn_id);
+  const reportedTurn = await resume(true);
+  complete(reportedTurn.turn_id, 'Claude continuation');
+  assert.equal(summary().parent_continuation_pending, false);
+  assert.deepEqual(controller.eventsAfter().filter(event => event.kind === 'completed').map(event => event.result), ['Claude continuation']);
 });
 
 test('user stop cancels an in-flight followup before it can start', async t => {

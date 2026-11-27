@@ -126,6 +126,9 @@ export class AgentController extends EventEmitter {
       if (a.threadId && this.pausedThreads.has(a.threadId)) a.userPaused = true;
       if (a.userPaused) a.interrupted = true;
       if (a.userPaused && a.threadId) this.pausedThreads.add(a.threadId);
+      if (a.userPaused && a.turnOrigin !== 'user' && (a.status === 'interrupted' || ACTIVE.has(a.status) || a.turnId || a.pauseReconcileTurnId || a.reconcileTurnId)) {
+        a.parentContinuationPending = true;
+      }
       this.agents.set(a.id, a);
       if (a.threadId) this.threads.set(a.threadId, a);
       // Older controllers saved a transport loss as a terminal failure, or
@@ -227,7 +230,9 @@ export class AgentController extends EventEmitter {
       case 'interrupt_agent': return this.interrupt(this.find(args.target));
       case 'ui_interrupt': return this.uiInterrupt(this.find(args.target));
       case 'ui_interrupt_all': return this.uiInterruptAll();
-      case 'ui_send': return this.uiSend(this.find(args.target), args.message, args.attachments, { privateTask: args.private_task, reportToParent: args.report_to_parent });
+      case 'ui_send': return this.uiSend(this.find(args.target), args.message, args.attachments, {
+        privateTask: args.private_task, reportToParent: args.report_to_parent, expectedTurnId: args.expected_turn_id,
+      });
       case 'close_agent': return this.closeSelected(args);
       case 'answer_agent': return this.answer(this.find(args.target), args.request_id, args.answer);
       default: throw new Error(`Unknown operation: ${operation}`);
@@ -921,7 +926,15 @@ export class AgentController extends EventEmitter {
     } finally { const a = this.threads.get(id); if (a) a.adopting = false; this.reservations.delete(reservation); this.adoptions.delete(id); }
   }
 
-  async send(a, message, { followup = false, existingReservation, origin, privateTask = false, reportToParent = false, expectedReportTurnId, resumeToken, attachments = [], replacementModel, recoveryTicket, retryAfterFix, action } = {}) {
+  checkExpectedTurn(a, expectedTurnId) {
+    if (expectedTurnId === null) {
+      if (ACTIVE.has(a.status)) throw preflightFailure(new Error('The agent started another turn before the message could be sent. Inspect the same agent before retrying.'));
+    } else if (expectedTurnId !== undefined && (!ACTIVE.has(a.status) || a.turnId !== expectedTurnId)) {
+      throw preflightFailure(new Error('The selected turn ended or changed before the message could be sent. Inspect the same agent before retrying.'));
+    }
+  }
+
+  async send(a, message, { followup = false, existingReservation, origin, privateTask = false, reportToParent, expectedTurnId, resumeToken, attachments = [], replacementModel, recoveryTicket, retryAfterFix, action } = {}) {
     if (!nonempty(message) && !(origin === 'user' && attachments.length)) throw preflightFailure(new TypeError('message must be nonempty.'));
     if (a.userResumeToken && a.userResumeToken !== resumeToken) throw new Error('A direct user message is resuming this agent; retry after it completes.');
     if (a.userPaused) throw new Error('This agent is paused by the user. The user can resume it with a direct message in the Codex interface.');
@@ -939,34 +952,39 @@ export class AgentController extends EventEmitter {
     if (a.removing || this.agents.get(a.id) !== a) throw new Error('This agent is closing or has been closed. Use list_agents to confirm its status before continuing.');
     if (replacementModel !== undefined) this.requireIdleReplacement(a);
     if (a.pending.length || a.status === 'waiting') throw new Error('Agent is waiting for a response; use answer_agent with its pending request_id.');
-    if (expectedReportTurnId && a.turnId !== expectedReportTurnId) throw new Error('The turn selected for sharing already ended. Send a separate message with the option to share its final reply.');
+    this.checkExpectedTurn(a, expectedTurnId);
     if (ACTIVE.has(a.status)) {
       if (privateTask && a.turnOrigin !== 'user') throw new Error('This agent is working on a Claude task. Wait for it to finish before starting a separate private question.');
       if (!a.turnId || a.status === 'compacting') throw new Error('Agent turn is not steerable yet.');
       const turnId = a.turnId, turnOrigin = a.turnOrigin;
+      const changesReport = origin === 'user' && turnOrigin === 'user' && reportToParent !== undefined;
       a.sending = (a.sending ?? 0) + 1;
       try {
         const response = await this.rpc('turn/steer', { threadId: a.threadId, expectedTurnId: turnId, input: wireInput });
         // The acknowledgement can arrive after this turn completed and even
         // after another turn started. Never transfer ownership of that new turn.
         const crossedCompletion = a.turnId !== turnId || a.completedTurns.has(turnId);
-        if (crossedCompletion || reportToParent && response?.turnId !== turnId) {
+        if (crossedCompletion || changesReport && (response?.turnId !== turnId || a.userPaused || (a.controlEpoch ?? 0) !== epoch)) {
           await this.persist();
           return { agent_id: a.id, status: 'steer_unconfirmed', turn_id: turnId,
-            recovery: reportToParent ? 'Codex could not confirm the exact turn for sharing. Once it has finished, send a separate message with the option to share its final reply.' :
+            recovery: changesReport ? 'Codex could not confirm the message and final reply setting for this turn. Inspect the same agent before retrying.' :
               'The turn completed while Codex was acknowledging the message. The message outcome is unknown. Inspect the same agent before retrying.' };
         }
-        if (reportToParent && a.turnOrigin === 'user' && !a.userPaused && (a.controlEpoch ?? 0) === epoch) a.parentReportTurnId = turnId;
+        const reportChanged = changesReport && a.turnOrigin === 'user' && (a.parentReportTurnId === turnId) !== reportToParent;
+        if (reportChanged) a.parentReportTurnId = reportToParent ? turnId : null;
         if (followup && origin !== 'user' && turnOrigin === 'user' && a.turnOrigin === 'user') {
           // A private final item may precede the turn completion notification.
           // Never reuse that already-observed text as the new parent's result.
           resetAnswer(a, turnId);
           a.liveAnswerOnly = true;
           a.turnOrigin = 'parent';
+          a.parentReportTurnId = null;
         }
+        const routing = origin === 'user' ? { turn_origin: a.turnOrigin,
+          final_reply_to_parent: a.turnOrigin !== 'user' || a.parentReportTurnId === turnId, report_changed: reportChanged } : {};
         this.action('send', a, message, origin, attachments, turnId, 'steer');
         await this.persist();
-        return { agent_id: a.id, status: 'steered', turn_id: response.turnId ?? turnId };
+        return { agent_id: a.id, status: 'steered', turn_id: response.turnId ?? turnId, ...routing };
       } finally { a.sending--; if (a.interrupted) this.stopTree(a).catch(() => {}); }
     }
     if (a.resuming) throw new Error('Agent followup is already starting.');
@@ -1036,13 +1054,13 @@ export class AgentController extends EventEmitter {
         await this.persist();
         return { agent_id: a.id, status: 'stored', model_turn_started: false };
       }
-      const recipient = origin === 'user' && (privateTask || !a.parentContinuationPending) ? 'user' : 'parent';
+      const recipient = origin === 'user' && (reportToParent !== undefined || privateTask || !a.parentContinuationPending) ? 'user' : 'parent';
       const startedTurnId = await this.startTurn(a, wireInput, { newTask: true, origin: recipient, reportToParent, plan, action });
       this.action('send', a, message, origin, attachments, startedTurnId, 'start');
       await this.persist();
       const result = this.view(a);
       this.markActionFailureReported(action, a.error, result);
-      return result;
+      return origin === 'user' ? { ...result, final_reply_to_parent: recipient === 'parent' || reportToParent === true, report_changed: false } : result;
     } finally { a.startAction = null; a.resuming = false; if (a.interrupted) this.stopTree(a).catch(() => {}); }
   }
 
@@ -1192,6 +1210,7 @@ export class AgentController extends EventEmitter {
 
   prepareUserInterrupt(a) {
     const changed = !a.userPaused;
+    if (a.turnOrigin !== 'user' && (ACTIVE.has(a.status) || a.turnId || a.reconcileTurnId)) a.parentContinuationPending = true;
     a.userPaused = true; a.interrupted = true; a.controlEpoch = (a.controlEpoch ?? 0) + 1;
     if (a.threadId) this.pausedThreads.add(a.threadId);
     for (const [threadId, root] of this.descendants) if (root === a) this.pausedThreads.add(threadId);
@@ -1256,17 +1275,19 @@ export class AgentController extends EventEmitter {
     } finally { clearTimeout(timer); }
   }
 
-  async uiSend(a, message, attachments, { privateTask = false, reportToParent = false } = {}) {
+  async uiSend(a, message, attachments, { privateTask = false, reportToParent, expectedTurnId } = {}) {
     if (this.stopAllInProgress) throw new Error('A user stop-all action is in progress; retry afterward.');
     if (typeof privateTask !== 'boolean') throw new TypeError('private_task must be a boolean.');
-    if (typeof reportToParent !== 'boolean') throw new TypeError('report_to_parent must be a boolean.');
+    if (reportToParent !== undefined && typeof reportToParent !== 'boolean') throw new TypeError('report_to_parent must be a boolean.');
+    if (expectedTurnId !== undefined && expectedTurnId !== null && !nonempty(expectedTurnId)) throw preflightFailure(new TypeError('expected_turn_id must be a nonempty string or null.'));
+    this.checkExpectedTurn(a, expectedTurnId);
     if (message !== undefined && typeof message !== 'string') throw new TypeError('message must be a string.');
     if (a.userResumeToken) throw new Error('A direct user message is already being delivered.');
     const resumeToken = Symbol('user resume');
     const epoch = a.controlEpoch ?? 0;
-    const reportingActive = reportToParent && ACTIVE.has(a.status);
-    if (reportingActive && !a.turnId) throw new Error('Wait until the current turn can accept a message or has finished before requesting a report.');
-    const expectedReportTurnId = reportingActive ? a.turnId : undefined;
+    const changesActiveReport = reportToParent !== undefined && a.turnOrigin === 'user' && ACTIVE.has(a.status);
+    if (changesActiveReport && !a.turnId) throw new Error('Wait until the current turn can accept a message or has finished.');
+    if (expectedTurnId === undefined && changesActiveReport) expectedTurnId = a.turnId;
     a.userResumeToken = resumeToken;
     try {
       const files = await prepareAttachments(attachments);
@@ -1280,7 +1301,7 @@ export class AgentController extends EventEmitter {
       try {
         a.userPaused = false; a.userControlStatus = null; a.userPauseId = null;
         if (wasPaused) await this.persist();
-        const result = await this.send(a, message, { followup: true, origin: 'user', privateTask, reportToParent, expectedReportTurnId, resumeToken, attachments: files });
+        const result = await this.send(a, message, { followup: true, origin: 'user', privateTask, reportToParent, expectedTurnId, resumeToken, attachments: files });
         if (wasPaused && !a.userPaused && a.threadId) this.pausedThreads.delete(a.threadId);
         await this.persist();
         const delivery = ['steered', 'steer_unconfirmed'].includes(result.status) ? result.status : 'started';
@@ -1641,13 +1662,13 @@ export class AgentController extends EventEmitter {
     a.terminalEmitted = true;
     a.status = kind; a.activity = kind; a.turnId = null; a.recovery = null;
     if (kind !== 'completed') resetAnswer(a);
-    if (kind === 'completed' && a.turnOrigin !== 'user') a.parentContinuationPending = false;
     // Descendants can outlive the root turn. Their wire IDs remain answerable
     // until their own turn ends, the server resolves them, or the controller closes.
     a.pending = a.pending.filter((request) => request.params.threadId !== a.threadId);
     this.pruneRequestEvents(a);
     if (kind === 'failed' || kind === 'unknown') a.error = details;
     const event = this.publish(a, kind, details);
+    if (kind === 'completed' && event) a.parentContinuationPending = false;
     if (event && action) { action.failureDetails = details; action.trackFailure(event); }
     this.updateStopStatus(a);
   }
@@ -1679,7 +1700,7 @@ export class AgentController extends EventEmitter {
         const limitation = parentNotificationLimitation(parentNotificationCapability(a));
         const problem = !direct ? 'Send your update to your Codex parent agent, which can coordinate with Claude.' :
           a.userPaused ? 'The agent is paused. Resume it with a direct user message before notifying Claude.' :
-          activeTurnId && a.parentReportTurnId === activeTurnId ? 'The user selected your final reply to share with Claude. Put the report in that reply.' :
+          parentReportPending(a) ? 'The user selected your final reply to share with Claude. Put the report in that reply.' :
           limitation ?? (!nonempty(p.arguments?.message) ? 'A nonempty message is required.' : undefined);
         if (problem) {
           await this.client.respond(message.id, { contentItems: [{ type: 'inputText', text: problem }], success: false });
