@@ -178,6 +178,122 @@ const flushTimers = async (ui) => {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const messages = async (ui) => nodes(await ui.draw()).filter(node => node.type === 'Markdown').map(node => node.props.text);
 
+test('a held window admits adjacent live groups below the reader without moving the viewport', async t => {
+  t.after(closeUI);
+  const initial = Array.from({ length: 20 }, (_, i) => entry(String(i), 'agentMessage', 'message ' + i));
+  let revision = 1, entries = initial;
+  const ui = await setup(async op => op === 'ui_list' ? { agents: [{ agent_id: 'a', status: 'running' }] } :
+    op === 'ui_history' ? { entries: [], next_cursor: null } : { revision, entries }, { autoPaint: true });
+  await flushTimers(ui);
+  await ui.scroll(-40, 50);
+  const moves = ui.scrolls.length;
+  for (let i = 20; i < 24; i++) {
+    entries = [entry(String(i), 'agentMessage', 'message ' + i)]; revision++;
+    await ui.tick();
+    const text = ui.painted().filter(node => node.type === 'Markdown').map(node => node.props.text);
+    assert.deepEqual(text, Array.from({ length: i + 1 }, (_, index) => 'message ' + index));
+  }
+  assert.equal(ui.scrolls.length, moves, 'appending below never scrolls the reader');
+});
+
+test('a live cache overflow fills disjoint native pages between saved history and the live suffix', async t => {
+  t.after(closeUI);
+  const rows = Array.from({ length: 89 }, (_, i) => entry(String(i), 'agentMessage', 'message ' + i));
+  let live = { revision: 1, entries: [] }, releaseGap, releaseOlder;
+  const older = { turns_cursor: 'older' }, boundary = { items_cursor: 'boundary' };
+  const cursors = Array.from({ length: 9 }, (_, i) => ({ items_cursor: `gap-${i}` }));
+  const ui = await setup(async (op, args) => {
+    if (op === 'ui_list') return { agents: [{ agent_id: 'a', status: 'running' }] };
+    if (op === 'ui_revision') return live;
+    if (args.request_budget) {
+      assert.equal(args.request_budget, 6);
+      if (!args.cursor) return new Promise(resolve => { releaseGap = resolve; });
+      if (args.cursor.items_cursor === 'boundary') return { entries: rows.slice(6, 12), next_cursor: older };
+      const page = cursors.findIndex(cursor => cursor.items_cursor === args.cursor.items_cursor);
+      if (page === 0) return { entries: [], next_cursor: cursors[1] };
+      if (page > 0) return { entries: rows.slice(24 - 2 * page, 26 - 2 * page), next_cursor: cursors[page + 1] ?? boundary };
+      throw new Error('gap read entered the older-history cursor');
+    }
+    if (!args.cursor) return { entries: rows.slice(0, 8), next_cursor: older };
+    assert.deepEqual(args.cursor, older);
+    return new Promise(resolve => { releaseOlder = resolve; });
+  }, { autoPaint: true });
+  await flushTimers(ui);
+  await ui.scroll(-40, 50);
+  const moves = ui.scrolls.length;
+  const gapCalls = () => ui.calls.filter(call => call.operation === 'ui_history' && call.args.request_budget);
+  await ui.tick();
+  assert.equal(gapCalls().length, 0, 'ordinary revisions reuse known history');
+  live = { revision: 2, entries: rows.slice(24, 88), history_gap: true };
+  await ui.tick();
+  assert.equal(typeof releaseGap, 'function');
+  live = { revision: 3, entries: rows.slice(88) };
+  await ui.tick();
+  assert.equal(gapCalls().length, 1, 'a blocked native request does not block live polling or duplicate the request');
+  assert.match(JSON.stringify(ui.painted()), /message 88/);
+  releaseGap({ entries: rows.slice(24, 88), next_cursor: cursors[0] });
+  await settle();
+  for (const _ of [...cursors, boundary]) { await ui.tick(); await settle(); }
+  await ui.tick();
+  assert.deepEqual(gapCalls().map(call => call.args.cursor), [null, ...cursors, boundary]);
+  assert.deepEqual(await messages(ui), rows.map(row => row.data.text));
+  assert.equal(ui.scrolls.length, moves, 'backfill keeps the parked reader in place');
+  await ui.scroll(-50, 0);
+  releaseOlder({ entries: [entry('earlier', 'agentMessage', 'older page')], next_cursor: null });
+  await flushTimers(ui);
+  assert.deepEqual((await messages(ui)).slice(0, 3), ['older page', 'message 0', 'message 1']);
+});
+
+test('a second live reset replaces a pending probe and reuses a native anchor without saved history', async t => {
+  t.after(closeUI);
+  const rows = Array.from({ length: 13 }, (_, i) => entry(String(i), 'agentMessage', 'message ' + i));
+  const probes = [];
+  let live = { revision: 1, entries: rows.slice(0, 4) };
+  const ui = await setup(async (op, args) => {
+    if (op === 'ui_list') return { agents: [{ agent_id: 'a', status: 'running' }] };
+    if (op === 'ui_revision') return live;
+    if (args.request_budget) return new Promise(resolve => { probes.push({ args, resolve }); });
+    return { entries: [], next_cursor: null };
+  }, { autoPaint: true });
+  await flushTimers(ui);
+  live = { revision: 2, entries: rows.slice(6, 9), history_gap: true };
+  await ui.tick(); await flushTimers(ui);
+  live = { revision: 3, entries: rows.slice(11), history_gap: true };
+  await ui.tick(); await flushTimers(ui);
+  assert.equal(probes.length, 1);
+  probes[0].resolve({ entries: [rows[3], entry('stale', 'agentMessage', 'stale page'), rows[6]], next_cursor: null });
+  await settle();
+  assert.ok(!(await messages(ui)).includes('stale page'));
+  await ui.tick();
+  assert.deepEqual(probes.map(probe => probe.args.cursor), [null, null]);
+  const before = tailCount(ui.scrolls);
+  probes[1].resolve({ entries: rows.slice(2), next_cursor: null });
+  await flushTimers(ui);
+  assert.deepEqual(await messages(ui), rows.map(row => row.data.text));
+  assert.equal(tailCount(ui.scrolls), before + 1, 'the verified gap is painted with the tail request');
+  await ui.tick();
+  assert.equal(probes.length, 2);
+});
+
+test('folding an earlier turn preserves the same messages in the reading window', async t => {
+  t.after(closeUI);
+  let revision = 1;
+  const initial = Array.from({ length: 40 }, (_, i) => ({
+    ...entry(String(i), 'agentMessage', 'message ' + i + ' ' + 'x'.repeat(6000)), turn_id: i < 16 ? 'earlier' : 'current',
+  }));
+  const ui = await setup(async op => op === 'ui_list' ? { agents: [{ agent_id: 'a', status: 'running' }] } :
+    op === 'ui_history' ? { entries: [], next_cursor: null } : { revision, entries: revision === 1 ? initial : [],
+      turns: [{ id: 'earlier', status: revision === 1 ? 'running' : 'completed' }] }, { autoPaint: true });
+  await flushTimers(ui);
+  await ui.scroll(-40, 50);
+  const visible = () => ui.painted().filter(node => node.type === 'Markdown').map(node => node.props.text.split(' ', 2)[1]);
+  const before = visible(), moves = ui.scrolls.length;
+  assert.ok(Number(before[0]) >= 16 && before.length > 2);
+  revision++; await ui.tick();
+  assert.deepEqual(visible(), before);
+  assert.equal(ui.scrolls.length, moves);
+});
+
 for (const { name, by, offset, shouldFollow } of [
   { name: 'layout growth', by: 0, offset: 90, shouldFollow: true },
   { name: 'upward scrolling', by: -1, offset: 89, shouldFollow: false },

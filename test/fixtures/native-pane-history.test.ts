@@ -5,12 +5,13 @@ const paneKey = 'codex_subagent_activity';
 for (const count of [0, 1, 120]) {
   test(`desktop opens a completed agent with ${count} saved messages`, async ($, on) => {
     mock.env(on, {});
-    mock.clock(on);
+    const clock = mock.clock(on);
     on('session.id', () => ({ value: 'offline-pane-history' }));
     on('session.cwd', () => ({ value: 'C:/offline-pane-test' }));
 
     const agent = { agent_id: 'history-agent', name: 'History agent', status: 'completed' };
     const sends = [];
+    let revision = 1, liveEntries = [];
     const entries = Array.from({ length: count }, (_, index) => ({
       id: `message-${index}`,
       turn_id: `turn-${index}`,
@@ -24,8 +25,8 @@ for (const count of [0, 1, 120]) {
         return { value: { exitCode: 0, stdout: JSON.stringify({ ...agent, delivery: 'started', final_reply_to_parent: true }), stderr: '' } };
       }
       const response = operation === 'ui_list' ? { agents: [agent] } :
-        operation === 'ui_history' ? { revision: 1, entries, next_cursor: count > 1 ? 'older' : null } :
-        { revision: 1, entries: [], next_cursor: null };
+        operation === 'ui_history' ? { entries, next_cursor: count > 1 ? 'older' : null } :
+        { revision, ...(args.revision !== revision ? { entries: liveEntries, agent } : {}) };
       return { value: { exitCode: 0, stdout: JSON.stringify(response), stderr: '' } };
     });
     on('ui.open', { id: paneKey }, () => ({ value: { isPlaced: true } }));
@@ -52,6 +53,21 @@ for (const count of [0, 1, 120]) {
       const sensors = clients.filter(node => node.key?.startsWith(`codex_band_part_${agent.agent_id}_`));
       if (count > 1) expect(sensors.length).toBeGreaterThan(1);
       else expect(sensors).toHaveLength(0);
+      if (count > 1) {
+        agent.status = 'running';
+        // Let the recurring clock alone update the mounted pane. Cover both a
+        // new message and growth of the same Markdown leaf after a tool call.
+        const current = { id: 'active-reply', turn_id: 'active-turn', type: 'agentMessage', data: { text: '' } };
+        liveEntries = [{ id: 'tool', turn_id: 'active-turn', type: 'commandExecution', data: { command: 'pwd' } }, current];
+        for (const value of ['Working', 'Working on the next step']) {
+          current.data.text = value;
+          revision++;
+          await clock.advance(1000);
+          await clock.settle();
+          const live = await pane.findAll({ type: 'Markdown' });
+          expect(live.some(node => node.props.text === value)).toBe(true);
+        }
+      }
       if (!count) {
         const key = `codex_delivery_choice_${agent.agent_id}`;
         const checkbox = async () => (await pane.findAll({ type: 'Button' })).find(button => button.key === key);

@@ -4,6 +4,7 @@ import { registerUI, openAgent, closeUI } from '../hooks/ui.js';
 import { nativeHooks } from './native-hooks.mjs';
 import navigationSync from '../hooks/navigation-sync.js';
 import historySize from '../hooks/history-size.js';
+import { probeDenial } from '../hooks/pane-scroll.js';
 
 const nodes = tree => tree && typeof tree === 'object' ? [tree, ...(tree.props?.children || []).flatMap(nodes)] : [];
 const entry = i => ({ id: `m${i}`, turn_id: 't', type: 'agentMessage', data: { text: `message-${i}` } });
@@ -53,9 +54,9 @@ async function setup({ live = [], history = () => ({ entries: [], next_cursor: n
             return result;
           }
           const commit = await commitScroll(args, e, result);
-          samples.push({ args, before: offset, after: commit.deny ? offset : result.offset });
+          samples.push({ args, before: offset, after: commit.deny || commit.ignored ? offset : result.offset });
           if (commit.deny) return commit;
-          offset = result.offset;
+          if (!commit.ignored) offset = result.offset;
         }
         return {};
       },
@@ -114,6 +115,7 @@ const upward = (h, contentRows = 10, by = -1) => h.host.dispatch('ui.scroll', { 
 const navigations = h => h.host.calls.filter(call => call.event === 'ui.message' && call.input.data?.action === 'navigate').length;
 const readyToken = h => h.painted.find(n => n.props.module === './navigation-sync.js')?.props.props.token;
 const settling = h => h.painted.some(n => n.props.key === 'codex_history_settling_a');
+const endWrites = samples => samples.filter(sample => sample.args.to === 'end' && sample.deny !== probeDenial);
 
 const longEntries = () => Array.from({ length: 100 }, (_, i) => ({ ...entry(i), data: { text: `message-${i} ${'x'.repeat(4000)}` } }));
 
@@ -326,7 +328,7 @@ test('one downward movement reaching the rounded desktop end loads the next wind
 test('installing a reading marker at the render budget keeps tall history at the same viewport row', async t => {
   const tall = (i, length = 8550) => ({ ...entry(i), data: { text: `message-${i}\n`.padEnd(length, 'a line of history content\n') } });
   let revision = 1, live = Array.from({ length: 25 }, (_, i) => tall(i)), growth = 0, h;
-  const loaded = Array.from({ length: 6 }, (_, i) => tall(25 + i, 6500));
+  const loaded = Array.from({ length: 6 }, (_, i) => tall(25 + i, i ? 6500 : 8550));
   const ids = () => messages(h).map(text => Number(text.match(/^message-(\d+)/)[1]));
   const textRows = text => text.split('\n').length;
   const messageRows = node => textRows(node.props.text);
@@ -577,7 +579,7 @@ test('one jump from older history settles at the newest footer through a delayed
   const samples = h.samples.slice(prior), end = contentRows(h.painted) - 10;
   const moved = samples.filter(sample => sample.before !== sample.after);
   assert.ok(refused);
-  assert.equal(samples.filter(sample => sample.args.to === 'end').length, 2, 'the same click retries the refused end');
+  assert.equal(endWrites(samples).length, 2, 'the same click retries the refused end');
   assert.deepEqual(moved.map(sample => [sample.args.to, sample.after]), [['end', end]], 'probes leave the viewport in place');
   assert.equal(h.offset, end);
 
@@ -587,9 +589,10 @@ test('one jump from older history settles at the newest footer through a delayed
   assert.equal(h.offset, end - 3, 'an upward wheel beginning at the real end can read immediately');
 });
 
-test('one jump reaches native end after the latest frame paints without a tail marker', async t => {
-  let jumping = false, refused = 0, missing = 0;
+test('one jump reaches native end when the tail marker and the first paint post are lost', async t => {
+  let jumping = false, refused = 0, missing = 0, posts = 0;
   const h = await setup({ live: longEntries(), vectorControls: true,
+    acceptSurfacePost: data => !jumping || data.action !== 'tail' || ++posts > 1,
     onMeasurement(key) {
       if (jumping && key.startsWith('codex_tail_a_')) {
         missing++;
@@ -608,11 +611,31 @@ test('one jump reaches native end after the latest frame paints without a tail m
   await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_jump_a_viewport', data: { action: 'activate', expanded: false } }));
   await h.waitNavigation(); await h.draw();
   assert.ok(missing > 0, 'the native key table never admits the new tail marker');
+  assert.ok(posts > 1, 'the same click requests another paint post');
   assert.ok(h.host.calls.slice(priorDispatches).some(call => call.input.data?.action === 'tail'), 'the latest frame acknowledges the jump');
   const samples = h.samples.slice(prior), end = messages(h).length;
-  assert.equal(samples.filter(sample => sample.args.to === 'end').length, 7, 'refusal through one second is retried by the same click');
+  assert.equal(endWrites(samples).length, 7, 'refusal through one second is retried by the same click');
   assert.deepEqual(samples.filter(sample => sample.before !== sample.after).map(sample => sample.after), [end]);
   assert.ok(hasMessage(h, 'message-99 '));
+  assert.equal(h.offset, end);
+});
+
+test('one jump rechecks a reported end placement before revealing the latest footer', async t => {
+  let jumping = false, accepted = 0;
+  const h = await setup({ live: longEntries(), vectorControls: true, commitScroll({ to }) {
+    if (jumping && to === 'end' && ++accepted === 1) return { ignored: true };
+    return {};
+  } });
+  t.after(h.close);
+  await h.wheel(-1); await h.waitNavigation();
+  assert.ok(!hasMessage(h, 'message-99 '));
+  jumping = true;
+  const before = h.offset, prior = h.samples.length;
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_jump_a_viewport', data: { action: 'activate', expanded: false } }));
+  await h.draw();
+  assert.ok(hasMessage(h, 'message-99 '));
+  const writes = endWrites(h.samples.slice(prior)), end = messages(h).length;
+  assert.deepEqual(writes.map(sample => sample.after), [before, end]);
   assert.equal(h.offset, end);
 });
 
@@ -1034,4 +1057,77 @@ test('successive visits to the physical top consume cached older pages to the fi
   await visitTop(0);
   assert.equal(h.offset, 0);
   assert.deepEqual(cursors(), [2, 1, 0]);
+});
+
+test('new activity at the bottom supersedes a pending automatic short-pane fill', async t => {
+  let version = 1, delayNavigate = true;
+  const h = await setup({
+    agents: [{ agent_id: 'a', status: 'running' }],
+    nativeContentRows: () => version === 1 ? 10 : 80,
+    history: ({ cursor }) => cursor ? { entries: [entry(0)], next_cursor: null } : { entries: [entry(1)], next_cursor: { index: 0 } },
+    revision: () => ({ revision: version, entries: version === 1 ? [] : [entry(version)] }),
+    acceptSurfacePost: data => data.action !== 'navigate' || !delayNavigate,
+  }); t.after(h.close);
+  const oldRequest = await waitFor(() => readyToken(h));
+  version++; await h.tick(); delayNavigate = false;
+  await h.waitNavigation();
+  assert.ok(hasMessage(h, 'message-2'), 'live data paints while the older page is being positioned');
+  assert.equal(h.offset, 70, 'no wheel or jump is needed to follow the new content');
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_navigation_sync_a', data: { action: 'navigate', token: oldRequest } }));
+  version++; await h.tick(); await h.waitNavigation();
+  assert.ok(hasMessage(h, 'message-3'), 'a late fill callback cannot freeze later revisions');
+});
+
+test('a measured downstream band exposes live content to ordinary scrolling while the reader stays still', async t => {
+  let version = 1;
+  const suffix = longEntries().slice(0, 12).map((item, index) => ({ ...item, id: 'live-' + index, data: { text: 'new-' + index + ' ' + 'x'.repeat(4000) } }));
+  const h = await setup({
+    agents: [{ agent_id: 'a', status: 'running' }], bodyColumns: 82, nativeContentRows: 220,
+    history: () => ({ entries: longEntries(), next_cursor: null }),
+    revision: () => ({ revision: version, entries: version === 1 ? [] : suffix }),
+  }); t.after(h.close);
+  await h.nativeMove(-45);
+  const offset = h.offset, moves = h.scrolls.length;
+  h.resetConstructed();
+  version++; await h.tick();
+  const sensor = await waitFor(() => h.painted.find(node => node.props.key === 'codex_band_size_a_below'));
+  const lower = () => h.painted.find(node => node.props.key === 'codex_history_band_below_a');
+  const measured = lower().props.height + 26;
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+    data: { action: 'history-band-size', key: sensor.props.props.key, rows: measured } }));
+  await h.draw();
+  assert.ok(lower().props.height >= measured, 'the measured next page is scrollable without a wheel-triggered expansion');
+  const first = nodes(lower()).find(node => node.type === 'Markdown');
+  assert.ok(first.props.text.startsWith('new-0 '), 'the next band begins with the immediate chronological neighbour');
+  assert.equal(h.offset, offset);
+  assert.equal(h.scrolls.length, moves);
+  assert.ok(h.maxConstructed < 3000, 'one append constructs only the budgeted viewport and neighbours');
+  for (let pass = 0; pass < 12 && !hasMessage(h, 'new-11 '); pass++) {
+    await h.nativeMove(1000);
+    await h.waitNavigation();
+  }
+  assert.ok(hasMessage(h, 'new-11 '), 'ordinary wheel navigation reaches the last live item');
+});
+
+test('adding a lower band preserves the older rows under a reader in the upper band', async t => {
+  let version = 1;
+  const h = await setup({
+    bodyColumns: 82, nativeContentRows: 220,
+    history: () => ({ entries: longEntries().slice(0, 17), next_cursor: null }),
+    revision: () => ({ revision: version, entries: version === 1 ? [] : longEntries().slice(17, 30) }),
+  }); t.after(h.close);
+  const upper = () => h.painted.find(node => node.props.key === 'codex_history_band_above_a');
+  const items = () => nodes(upper()).filter(node => node.type === 'Markdown').map(node => node.props.text.split(' ')[0]);
+  const sensor = h.painted.find(node => node.props.key === 'codex_band_size_a_above');
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+    data: { action: 'history-band-size', key: sensor.props.props.key, rows: 70 } }));
+  await h.draw();
+  const before = items();
+  assert.equal(before[0], 'message-0');
+  await h.nativeMove(20 - h.offset);
+  const moves = h.scrolls.length;
+  version++; await h.tick(); await h.draw();
+  assert.deepEqual(items(), before, 'the upstream rows currently on screen keep their allocation');
+  assert.equal(h.offset, 20);
+  assert.equal(h.scrolls.length, moves);
 });

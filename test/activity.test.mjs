@@ -64,6 +64,101 @@ test('only explicit final phase with completion is final in history and stream',
   store.close();
 });
 
+test('live revisions send ordered updates and the latest value across missed polls', t => {
+  const { client, store } = fixture();
+  t.after(() => store.close());
+  const emit = (method, turnId, params) => client.emit('notification', { method, params: { threadId: 'root', turnId, ...params } });
+  const item = (id, value, turnId = 'current') => emit('item/completed', turnId, { item: { id, ...value } });
+  const poll = revision => store.revision({ target: 'a', revision });
+
+  item('older', { type: 'agentMessage', text: 'Previous work' }, 'old');
+  const initial = poll();
+  assert.equal(initial.history_gap, undefined);
+  emit('turn/started', 'current', { turn: { id: 'current', startedAt: 10, status: 'inProgress' } });
+  item('prompt', { type: 'userMessage', content: [{ type: 'text', text: 'Check the build.' }] });
+  item('command', { type: 'commandExecution', command: 'node --test', startedAtMs: 11000 });
+  item('wait', { type: 'collabAgentToolCall', tool: 'wait', startedAtMs: 10500 });
+  emit('item/agentMessage/delta', 'current', { itemId: 'progress', delta: 'Checking ' });
+  const first = poll(initial.revision);
+  assert.deepEqual(first.entries.map(entry => entry.id), ['prompt', 'wait', 'command', 'progress']);
+  assert.equal(first.turns[0].opening_item_id, 'prompt');
+  assert.equal(first.history_gap, undefined);
+
+  emit('item/agentMessage/delta', 'current', { itemId: 'progress', delta: 'the ' });
+  emit('item/agentMessage/delta', 'current', { itemId: 'progress', delta: 'build.' });
+  const grown = poll(first.revision);
+  assert.deepEqual(grown.entries.map(entry => entry.id), ['progress']);
+  assert.equal(grown.entries[0].data.text, 'Checking the build.');
+  assert.deepEqual(poll(initial.revision).entries.map(entry => entry.id), ['prompt', 'wait', 'command', 'progress']);
+  assert.deepEqual(poll(initial.revision).entries.at(-1), grown.entries[0]);
+
+  emit('turn/completed', 'current', { turn: { id: 'current', status: 'interrupted', completedAt: 13 } });
+  const metadata = poll(grown.revision);
+  assert.deepEqual(metadata.entries, []);
+  assert.equal(metadata.turns[0].status, 'interrupted');
+  assert.equal(metadata.turns[0].duration_ms, 3000);
+  assert.equal(metadata.history_gap, undefined);
+  assert.equal(poll(metadata.revision).entries, undefined);
+  assert.equal(poll(metadata.revision).history_gap, undefined);
+  assert.deepEqual(poll(2).entries.map(entry => entry.id), ['older', 'prompt', 'wait', 'command', 'progress']);
+  assert.equal(poll(2).history_gap, true);
+  assert.equal(poll('invalid').history_gap, undefined);
+});
+
+test('live revisions resnapshot after helper restart or missed activity at cache rollover', t => {
+  const old = fixture(), restarted = fixture();
+  t.after(() => { old.store.close(); restarted.store.close(); });
+  const add = ({ client }, id, text) => client.emit('notification', { method: 'item/started',
+    params: { threadId: 'root', turnId: 'turn', item: { id, type: 'agentMessage', text } } });
+  const poll = revision => restarted.store.revision({ target: 'a', revision });
+
+  add(old, 'first', 'Before restart');
+  const oldRevision = old.store.revision({ target: 'a' }).revision;
+  add(restarted, 'first', 'After restart');
+  const fromOld = poll(oldRevision);
+  assert.notEqual(fromOld.revision, oldRevision);
+  assert.equal(fromOld.entries[0].data.text, 'After restart');
+  assert.equal(fromOld.history_gap, true);
+
+  for (let i = 1; i < 64; i++) add(restarted, `item-${i}`, `Work ${i}`);
+  const full = poll();
+  assert.equal(full.entries.length, 64);
+  restarted.client.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: 'root', turnId: 'turn', itemId: 'first', delta: ' (updated)' } });
+  add(restarted, 'item-64', 'Work 64');
+  const stale = poll(full.revision);
+  assert.deepEqual(stale.entries, poll().entries);
+  assert.equal(stale.entries[0].id, 'item-1');
+  assert.equal(stale.entries.at(-1).id, 'item-64');
+  assert.equal(stale.history_gap, true);
+
+  add(restarted, 'item-65', 'Work 65');
+  const caughtUp = poll(stale.revision);
+  assert.deepEqual(caughtUp.entries.map(entry => entry.id), ['item-65']);
+  assert.equal(caughtUp.history_gap, undefined);
+
+  restarted.controller.emit('agentAction', { kind: 'close', agent_id: 'a' });
+  add(restarted, 'new-bucket', 'A new activity bucket');
+  const recreated = poll(caughtUp.revision);
+  assert.deepEqual(recreated.entries.map(entry => entry.id), ['new-bucket']);
+  assert.equal(recreated.history_gap, true);
+});
+
+test('rollover of turn metadata alone does not report a gap in native items', t => {
+  const { client, store } = fixture();
+  t.after(() => store.close());
+  client.emit('notification', { method: 'item/completed', params: { threadId: 'root', turnId: 'visible',
+    item: { id: 'visible-progress', type: 'agentMessage', text: 'Progress', phase: 'commentary' } } });
+  const initial = store.revision({ target: 'a' });
+  for (let i = 0; i < 66; i++) {
+    client.emit('notification', { method: 'turn/completed', params: { threadId: 'root', turn: { id: `turn-${i}`, status: 'interrupted' } } });
+  }
+  const after = store.revision({ target: 'a', revision: initial.revision });
+  assert.deepEqual(after.entries, initial.entries);
+  assert.equal(after.turns.length, 64);
+  assert.equal(after.turns.at(-1).id, 'turn-65');
+  assert.equal(after.history_gap, undefined);
+});
+
 test('expand reads once, preserves rich text, and exports long messages at Unicode boundaries', async () => {
   const { client, store } = fixture();
   let calls = 0, text = '# Heading\n\n' + '**rich** 😀\n'.repeat(1000), type = 'agentMessage';
@@ -259,6 +354,16 @@ test('history advances through filtered pages with a bounded continuation', asyn
   const second = await store.history({ target: 'a', cursor: first.next_cursor });
   assert.deepEqual(second.entries.map(e => e.id), ['visible']);
   assert.equal(second.next_cursor, null);
+
+  const beforeBudget = calls;
+  await assert.rejects(() => store.history({ target: 'a', request_budget: 0 }), /request_budget/);
+  const small = await store.history({ target: 'a', request_budget: 3, fold_turns: true });
+  assert.equal(calls - beforeBudget, 3);
+  assert.deepEqual(small.entries, []);
+  assert.equal(small.next_cursor.items_cursor, '2');
+  const continued = await store.history({ target: 'a', request_budget: 3, fold_turns: true, cursor: small.next_cursor });
+  assert.equal(calls - beforeBudget, 6);
+  assert.equal(continued.next_cursor.items_cursor, '5');
 });
 
 test('history rejects repeated and malformed cursors across pages', async () => {

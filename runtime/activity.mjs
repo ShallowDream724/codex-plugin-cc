@@ -24,6 +24,8 @@ const LIVE_LIMIT = 64;
 const AGENT_LIMIT = 32;
 const INLINE_CACHE_LIMIT = 64;
 const PREVIEW_BUDGET = 8192;
+const HISTORY_REQUEST_LIMIT = 80;
+const REVISION_CURSOR = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:)([1-9]\d*)$/;
 const METADATA_CONCURRENCY = 4;
 const METADATA_TIMEOUT_MS = 800;
 const METADATA_RETRY_MS = 30000;
@@ -189,6 +191,7 @@ export class ActivityStore {
   static attach(client, controller, receipts) { return new ActivityStore({ client, controller, receipts }); }
   constructor({ client, controller, receipts, cacheLimits = { bytes: 256 * 1024 * 1024, files: 512 } }) {
     this.client = client; this.controller = controller; this.live = new Map(); this.nextRevision = 1;
+    this.entryRevisions = new WeakMap();
     this.agentNames = new Map(); this.turnStates = new Map();
     this.receipts = receipts;
     this.rolloutMedia = new RolloutMedia(client);
@@ -425,7 +428,10 @@ export class ActivityStore {
   }
   bucket(id) {
     let bucket = this.live.get(id);
-    if (!bucket) { bucket = { revision: this.nextRevision++, entries: [], updatedTurns: new Set() }; }
+    if (!bucket) {
+      const revision = this.nextRevision++;
+      bucket = { revision, revisionPrefix: `${randomUUID()}:`, entryRevisionFloor: revision, turnRevisionFloor: revision, entries: [], updatedTurns: new Map() };
+    }
     else this.live.delete(id);
     this.live.set(id, bucket);
     while (this.live.size > AGENT_LIMIT) this.live.delete(this.live.keys().next().value);
@@ -435,8 +441,12 @@ export class ActivityStore {
     const bucket = this.bucket(agent.id);
     const index = bucket.entries.findIndex((x) => x.turn_id === entry.turn_id && x.id === entry.id);
     if (index >= 0) bucket.entries[index] = entry; else bucket.entries.push(entry);
-    if (bucket.entries.length > LIVE_LIMIT) bucket.entries.splice(0, bucket.entries.length - LIVE_LIMIT);
     bucket.revision = this.nextRevision++;
+    this.entryRevisions.set(entry, bucket.revision);
+    if (bucket.entries.length > LIVE_LIMIT) {
+      const removed = bucket.entries.shift();
+      bucket.entryRevisionFloor = Math.max(bucket.entryRevisionFloor, this.entryRevisions.get(removed));
+    }
   }
   recordAction(action) {
     const agent = this.controller.agents.get(action.agent_id);
@@ -471,9 +481,13 @@ export class ActivityStore {
   }
   updateTurnRevision(bucket, id) {
     bucket.updatedTurns.delete(id);
-    bucket.updatedTurns.add(id);
-    if (bucket.updatedTurns.size > LIVE_LIMIT) bucket.updatedTurns.delete(bucket.updatedTurns.values().next().value);
     bucket.revision = this.nextRevision++;
+    bucket.updatedTurns.set(id, bucket.revision);
+    if (bucket.updatedTurns.size > LIVE_LIMIT) {
+      const [removed, revision] = bucket.updatedTurns.entries().next().value;
+      bucket.updatedTurns.delete(removed);
+      bucket.turnRevisionFloor = Math.max(bucket.turnRevisionFloor, revision);
+    }
   }
   supersedeTurn(agent, bucket, turn) {
     const meta = { ...turn, superseded: true };
@@ -576,15 +590,30 @@ export class ActivityStore {
   }
   revision({ target, revision } = {}) {
     const agent = this.find(target), bucket = this.bucket(agent.id);
-    const summary = { agent: this.summary(agent), revision: bucket.revision };
-    if (revision === bucket.revision) return summary;
+    const summary = { agent: this.summary(agent), revision: `${bucket.revisionPrefix}${bucket.revision}` };
+    if (revision === summary.revision) return summary;
+    // A cursor from a different helper, an evicted bucket, or a legacy client
+    // needs the whole retained snapshot. Clients merge both forms by item ID.
+    const cursor = typeof revision === 'string' ? REVISION_CURSOR.exec(revision) : null;
+    const sequence = Number(cursor?.[2]);
+    const validCursor = Number.isSafeInteger(sequence);
+    const sameBucket = validCursor && cursor[1] === bucket.revisionPrefix;
+    const since = sameBucket && sequence >= Math.max(bucket.entryRevisionFloor, bucket.turnRevisionFloor) && sequence < bucket.revision ? sequence : 0;
+    const legacyCursor = Number.isSafeInteger(revision) && revision > 0;
+    // Metadata-only rollover needs a fresh retained snapshot without asking
+    // the client to recover native items it has already received.
+    const historyGap = sameBucket ? sequence < bucket.entryRevisionFloor : validCursor || legacyCursor;
+    // Order against all retained entries before selecting the changed ones.
+    const entries = orderWaits(bucket.entries).filter(entry => this.entryRevisions.get(entry) > since);
     const inputTurns = new Set(bucket.entries.filter(entry => inputItem(entry.type)).map(entry => entry.turn_id));
-    const turns = [...new Set([...bucket.entries.map(entry => entry.turn_id), ...bucket.updatedTurns])].map(id => {
+    const turnIds = new Set(entries.map(entry => entry.turn_id));
+    for (const [id, changedAt] of bucket.updatedTurns) if (changedAt > since) turnIds.add(id);
+    const turns = [...turnIds].map(id => {
       const meta = this.turnStates.get(`${agent.threadId}:${id}`);
       // Attaching after turn/started yields only a suffix until history arrives.
       return meta && !meta.opening_item_id && inputTurns.has(id) ? { ...meta, history_start_loaded: false } : meta;
     }).filter(Boolean);
-    return { ...summary, entries: orderWaits(bucket.entries), ...(turns.length ? { turns } : {}) };
+    return { ...summary, entries, ...(turns.length ? { turns } : {}), ...(historyGap ? { history_gap: true } : {}) };
   }
   projectRecord(record, agent, turnId) {
     const item = record.item;
@@ -609,8 +638,10 @@ export class ActivityStore {
     }
     return page;
   }
-  async history({ target, cursor, limit = 30, character_budget: characterBudget, fold_turns: foldTurns = false, process_page: processPage } = {}) {
+  async history({ target, cursor, limit = 30, character_budget: characterBudget, fold_turns: foldTurns = false, process_page: processPage,
+    request_budget: requestBudget = HISTORY_REQUEST_LIMIT } = {}) {
     const agent = this.find(target);
+    if (!Number.isInteger(requestBudget) || requestBudget < 1 || requestBudget > HISTORY_REQUEST_LIMIT) throw new TypeError(`request_budget must be between 1 and ${HISTORY_REQUEST_LIMIT}.`);
     if (processPage !== undefined) {
       if (!processPage || typeof processPage.turn_id !== 'string' || !processPage.turn_id || !Number.isInteger(processPage.limit) || processPage.limit < 1 || processPage.limit > 50 ||
           (processPage.cursor != null && (typeof processPage.cursor !== 'string' || !processPage.cursor))) throw new TypeError('Invalid turn process page.');
@@ -649,7 +680,7 @@ export class ActivityStore {
       if (next && seen.has(next)) throw new Error('Repeated native history cursor.');
       return next ?? null;
     };
-    while (entries.length < limit && requests < 80 && !done && (characterBudget === undefined || projectedChars < characterBudget)) {
+    while (entries.length < limit && requests < requestBudget && !done && (characterBudget === undefined || projectedChars < characterBudget)) {
       if (!turnId) {
         turnPageCursor = turnsCursor ?? null;
         const page = await this.client.request('thread/turns/list', { threadId: agent.threadId, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded', ...(turnsCursor ? { cursor: turnsCursor } : {}) });

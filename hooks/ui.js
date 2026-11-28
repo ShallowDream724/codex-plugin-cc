@@ -11,6 +11,7 @@ import { fileChangeSummary, fileChangeSource } from '../shared/file-changes.mjs'
 import { compactKey, GROUP_RENDER_LIMIT, INPUT_RENDER_LIMIT, nativeRenderBudget, RENDER_LIMIT } from './render-budget.js';
 import { paneMarkerOffset, paneScroll, probeDenial } from './pane-scroll.js';
 import { historyWindowCost, historyWindowFits, planHistoryWindow } from './history-window.js';
+import { collectHistoryGap, HISTORY_GAP_PROBE_LIMIT, restartHistoryGap } from './history-gap.js';
 import { bandSections, cropBandSections, historyBand, historyCoreLimit, maxBandRows } from './history-band.js';
 import { mostRecentAgent, renderAgentDirectory } from './agent-directory.js';
 import { fileViewEntries, appendFilePage } from './file-stream.js';
@@ -39,6 +40,7 @@ const idOf = (agent) => agent.agent_id || agent.id;
 const summaryFields = ['name', 'model', 'reasoning_effort', 'context_source', 'permissions_mode', 'context_used_tokens', 'context_limit_tokens', 'status', 'user_paused', 'user_control_status', 'created_at_ms', 'last_activity_at_ms', 'parent_continuation_pending', 'turn_id', 'turn_origin', 'parent_notification', 'final_report_pending'];
 const summaries = (agents) => agents.map((agent) => ({ agent_id: idOf(agent), ...Object.fromEntries(summaryFields.filter((key) => Object.hasOwn(agent, key)).map((key) => [key, agent[key]])) }));
 const entryKey = (entry) => `${entry.turn_id || ''}:${entry.id}`;
+const nativeGapAnchor = entry => entry.turn_id && !String(entry.id).startsWith('action:');
 const detailKey = (entry, filePath, view) => JSON.stringify([entryKey(entry), filePath ?? null, ...(view ? [view] : [])]);
 const detailFor = (page, entry, filePath, view) => page.details.get(detailKey(entry, filePath, view));
 function cacheDetail(page, key, value) {
@@ -383,6 +385,38 @@ function retainedHistoryWindow(page, previous) {
   }
   return { start, count: previous.entries.length };
 }
+
+function retainLiveReadingWindow(page, previous) {
+  const all = page.timeline ??= conversationEntries(page.live, page);
+  const oldEnd = previous.start + previous.entries.length;
+  let start = previous.start, end = oldEnd;
+  const matches = (index, entry) => all[index] && entry && entryKey(all[index]) === entryKey(entry);
+  if (previous.entries.length && (!matches(start, previous.entries[0]) || !matches(end - 1, previous.entries.at(-1)))) {
+    // Finishing a turn can fold hundreds of rows before the reader. Preserve
+    // surviving groups by identity. Ordinary append and text deltas skip this scan.
+    const indices = new Map(all.map((entry, index) => [entryKey(entry), index]));
+    const position = entry => indices.get(entryKey(entry));
+    const first = previous.entries.find(entry => indices.has(entryKey(entry)));
+    const last = previous.entries.findLast(entry => indices.has(entryKey(entry)));
+    if (first) {
+      start = position(first); end = Math.max(start + 1, position(last) + 1);
+      page.renderedGroups = page.renderedGroups?.flatMap(group => {
+        const last = previous.entries[group.end - previous.start - 1];
+        const from = indices.get(group.key), to = last && position(last);
+        return from != null && to >= from ? [{ ...group, start: from, end: to + 1 }] : [];
+      });
+    } else {
+      const summary = all.findIndex(entry => entry.turn_id === previous.entries[0].turn_id && entry.type === 'turnSummary');
+      start = summary >= 0 ? summary : Math.min(start, Math.max(0, all.length - 1));
+      end = Math.min(all.length, start + previous.entries.length);
+      page.renderedGroups = null;
+    }
+  }
+  // Measured Desktop windows have a downstream band. Other surfaces can put
+  // the next records directly below the current groups up to the same budget.
+  if (!page.hasHistoryBands && oldEnd === previous.total) end = Math.min(all.length, start + RAW_WINDOW_LIMIT);
+  page.windowStart = start; page.windowEnd = end; page.windowSize = Math.max(1, end - start);
+}
 const PROCESS_PARALLEL_PAGES = 2;
 const PROCESS_CACHE_LIMIT = 16;
 const PROCESS_PREFETCH_ENTRIES = 50;
@@ -697,8 +731,9 @@ function atPaneBottom(offset, contentRows, bodyRows, surface) {
 const paneEnd = ({ contentRows, bodyRows }) => Math.max(0, contentRows - bodyRows);
 const bandSeamRows = 0.5;
 function reachesTail(page, view) {
-  return view && (view.start + view.entries.length >= view.total ||
-    page.lowerBand?.open && page.lowerBand.timeline === view.timeline && page.lowerBand.groups?.at(-1)?.end === view.total);
+  const band = page.lowerBand;
+  return view && (view.start + view.entries.length >= view.total || band?.open && band.naturalRows > 0 &&
+    band.rows >= band.naturalRows && band.timeline === view.timeline && band.groups?.at(-1)?.end === view.total);
 }
 function promoteUpperBand(page, e) {
   const band = page.upperBand, all = page.timeline;
@@ -851,78 +886,127 @@ function requestTail($, id, placement = null) {
   } else if (!pending.running) pending.attempt++;
   return invalidate($);
 }
-async function revealTail($, id, token, painted = false) {
+async function revealTail($, id, token, paintedFrame) {
   const page = pageFor(id), request = page.tailRequest;
   if (!request || request.token !== token) return;
-  request.painted ||= painted;
+  const desktop = page.surface === 'desktop', jump = desktop && request.placement === 'jump';
+  if (paintedFrame !== undefined) {
+    if (jump) {
+      if (request.frame?.token === paintedFrame) request.frame.painted = true;
+      else return;
+    } else request.painted = true;
+  }
   if (request.running) return;
   const current = () => state.opened && state.selected === id && state.pages.get(id) === page && page.tailRequest === request &&
     request.generation === state.generation && request.scrollGeneration === page.scrollGeneration &&
     page.followTail && !state.imagePreview;
   request.running = true;
-  const marker = tailKey(id, page.tailMarkerToken);
-  const desktop = page.surface === 'desktop';
   const desktopDelays = [0, 32, 64, 128, 256, 512, 512];
   const delays = desktop ? desktopDelays : [0, 32, 64, 128];
-  const newestDrawn = () => {
-    const view = page.renderedWindow;
-    return reachesTail(page, view);
-  };
+  const currentFrame = frame => !jump || frame && frame === request.frame && frame.timeline === page.timeline;
+  const newestDrawn = frame => currentFrame(frame) && reachesTail(page, page.renderedWindow);
   const beforeMove = event => Math.max(0, Math.min(paneEnd(event), event.offset - event.by));
   const geometry = (event, offset) => ({ contentRows: event.contentRows, bodyRows: event.bodyRows, offset });
-  let ready = false;
+  const readGeometry = async (args, frame, probeOnly = true) => {
+    let sample;
+    const capture = event => {
+      sample = geometry(event, probeOnly ? beforeMove(event) : paneEnd(event));
+      return sample.offset;
+    };
+    const probe = probeOnly ? { probing: true, observe(event) { capture(event); return { deny: probeDenial }; } } : null;
+    const valid = () => current() && currentFrame(frame);
+    const result = await scrollPane($, args, valid, probe, probeOnly ? null : capture).catch(() => ({ deny: 'not painted' }));
+    if (valid() && (probeOnly ? result?.deny === probeDenial : !result?.deny)) return sample;
+  };
+  const measureMarker = frame => readGeometry({ to: { key: tailKey(id, frame?.token ?? page.tailMarkerToken) }, block: 'end' }, frame, desktop);
+  let ready = false, readyFrame;
   try {
     for (const [attempt, delay] of delays.entries()) {
       if (delay) await new Promise(resolve => $.clock.after(delay, resolve));
       if (!current()) break;
       await refreshPaneGeometry($, page).catch(() => {});
       if (!current()) break;
-      let sample;
-      const capture = event => {
-        sample = geometry(event, desktop ? beforeMove(event) : paneEnd(event));
-        return sample.offset;
-      };
-      // A read of the end marker can overlap the first upward wheel. Only
-      // the later explicit end commit should ever move the desktop pane.
-      const probe = desktop ? { probing: true, observe(event) { capture(event); return { deny: probeDenial }; } } : null;
-      const result = await scrollPane($, { to: { key: marker }, block: 'end' }, current, probe, desktop ? null : capture).catch(() => ({ deny: 'not painted' }));
+      const frame = request.frame;
+      const measured = await measureMarker(frame);
       if (!current()) break;
-      const measured = (desktop ? result?.deny === probeDenial : !result?.deny) && sample;
-      const stable = measured && samePaneGeometry(request.sample, sample);
-      if (measured) request.sample = sample;
+      const previous = jump ? frame?.sample : request.sample;
+      const stable = measured && samePaneGeometry(previous, measured);
+      if (measured) {
+        request.sample = measured;
+        if (jump) frame.sample = measured;
+      }
       if (!desktop) {
         if (delay >= 64 && stable) break;
         continue;
       }
-      // A surface acknowledgment proves the new tree is painted even when
-      // the host's bounded key table has no tail marker.
-      if (newestDrawn() && (stable || measured && attempt === delays.length - 1 || request.painted && delay >= 64)) {
+      const painted = jump ? frame?.painted : request.painted;
+      if (newestDrawn(frame) && (stable || measured && attempt === delays.length - 1 || painted && delay >= 64)) {
         ready = true;
+        readyFrame = frame;
         break;
+      }
+      // The viewport client may lose its first post during the window swap.
+      if (jump && !painted && !measured && delay >= 64 && attempt < delays.length - 1) {
+        request.attempt++;
+        await invalidate($);
       }
     }
     if (!ready) return;
     // Give an accepted layout its own bounded end retries. A refusal can race
     // a surface report even if the first usable paint was the last probe.
-    for (const delay of desktopDelays) {
+    for (const [attempt, delay] of desktopDelays.entries()) {
       if (!current()) break;
       if (delay) {
         await new Promise(resolve => $.clock.after(delay, resolve));
         if (!current()) break;
         await refreshPaneGeometry($, page).catch(() => {});
       }
-      if (!current() || !newestDrawn()) continue;
-      let observed = false;
-      const end = await scrollPane($, { to: 'end' }, current, null, event => {
-        observed = true;
+      const frame = request.frame;
+      if (!current() || !newestDrawn(frame)) continue;
+      if (jump && frame !== readyFrame && !frame.painted) {
+        const measured = await measureMarker(frame);
+        if (!current() || !newestDrawn(frame)) continue;
+        if (!measured && !frame.painted) {
+          if (attempt < desktopDelays.length - 1) {
+            request.attempt++;
+            await invalidate($);
+          }
+          continue;
+        }
+      }
+      let target;
+      const valid = () => current() && newestDrawn(frame);
+      const end = await scrollPane($, { to: 'end' }, valid, null, event => {
+        target = geometry(event, event.offset);
+        if (jump) request.target = target;
         request.sample = geometry(event, beforeMove(event));
         return event.offset;
       }).catch(() => ({ deny: 'scroll refused' }));
-      if (current() && observed && !end?.deny) {
-        page.nativeFollowing = true;
-        page.jumpSettledAt = request.placement === 'jump' ? Date.now() : undefined;
-        break;
+      if (!valid() || !target || end?.deny) {
+        if (request.target === target) request.target = null;
+        continue;
       }
+      if (jump) {
+        // The accepted coordinate can still refer to the previous native
+        // extent. Read the actual position after the write and current paint.
+        let placed;
+        for (const delay of [0, 64, 128]) {
+          if (delay) await new Promise(resolve => $.clock.after(delay, resolve));
+          if (!valid()) break;
+          await refreshPaneGeometry($, page).catch(() => {});
+          const measured = await readGeometry({ to: 'end' }, frame);
+          if (measured && atPaneBottom(measured.offset, measured.contentRows, measured.bodyRows, 'desktop')) {
+            placed = measured;
+            break;
+          }
+        }
+        if (!valid() || !placed) continue;
+        page.scrollGeometry = { contentRows: placed.contentRows, bodyRows: placed.bodyRows };
+        state.scroll.set(id, placed.offset);
+      }
+      page.nativeFollowing = true;
+      page.jumpSettledAt = jump ? Date.now() : undefined;
+      break;
     }
   } finally {
     if (page.tailRequest === request) {
@@ -1149,10 +1233,10 @@ function finishHistoryNavigation(page, owner) {
   }
   return true;
 }
-async function browseHistory($, id, direction) {
+async function browseHistory($, id, owner) {
   const page = pageFor(id), gen = state.generation;
   if (page.navigating || state.imagePreview) return;
-  const owner = { direction }; page.navigationOwner = owner;
+  const { direction } = owner; page.navigationOwner = owner;
   page.readingAnchor = null;
   page.navigating = true; holdWindow(page);
   try {
@@ -1451,21 +1535,35 @@ async function chooseAttachments($, id, source = 'file') {
       page.liveError = '';
       let entriesChanged = false, appended = false; const hadRevision = page.revision !== undefined;
       if (result.entries && result.revision !== page.revision) {
-        const known = new Set(page.live.map(entryKey));
-        appended = result.entries.some(entry => !known.has(entryKey(entry)));
+        if (result.history_gap) {
+          const left = page.live.findLast(nativeGapAnchor);
+          if (left) page.historyGap = restartHistoryGap(page.historyGap, entryKey(left), left.turn_id);
+        }
+        const reading = !page.followTail && !page.navigationRequest && !page.navigationOwner && !page.windowAnchor && page.renderedWindow;
+        appended = result.entries.some(entry => !page.livePositions?.has(entryKey(entry)));
         entriesChanged = mergeLive(page, result.entries, false, result.turns);
         page.revision = result.revision;
+        if (entriesChanged) {
+          // A short pane borrows the reading window to fill older history.
+          // Live activity takes precedence while the reader still follows it.
+          const fill = page.navigationRequest ?? page.navigationOwner;
+          if (fill?.resumeTail && fill.scrollGeneration === page.scrollGeneration) resetTailWindow(page);
+          else if (reading) retainLiveReadingWindow(page, reading);
+        }
         dirty ||= entriesChanged;
       }
       if (appended && page.followTail) page.windowAnchor = null;
-      if (entriesChanged && hadRevision && !state.opening && page.followTail && !page.navigating && !page.scroller?.pending && !page.windowAnchor && page.afterSendGeneration === undefined && !state.imagePreview) {
+      if (entriesChanged && hadRevision && canFollowLive(page)) {
         // A successful end move doesn't guarantee the host will keep following
         // the next tree. Paint each accepted live change with its tail request.
         await requestTail($, id);
       } else if (dirty) await invalidate($);
       const selected = state.agents.find((agent) => idOf(agent) === id);
       if (selected && selected.status !== 'starting' && !page.historyChecked) await latestHistory($, id);
-      if (state.opened && state.selected === id && state.generation === gen) hydrateVisibleProcess($, id, page);
+      if (state.opened && state.selected === id && state.generation === gen) {
+        void readHistoryGap($, id, page, gen);
+        hydrateVisibleProcess($, id, page);
+      }
     } catch (error) {
       if (state.opened && state.selected === id && state.generation === gen) {
         const message = `无法更新对话：${failureText(error)}。请重试。`;
@@ -1483,6 +1581,43 @@ async function chooseAttachments($, id, source = 'file') {
         if (sentGeneration === gen && state.opened && state.selected === id && state.generation === gen && page.followTail && page.afterSendScrollGeneration === page.scrollGeneration && !state.imagePreview) await requestTail($, id);
       }
     }
+  }
+  function canFollowLive(page) {
+    return !state.opening && page.followTail && !page.navigating && !page.scroller?.pending && !page.windowAnchor &&
+      page.afterSendGeneration === undefined && !state.imagePreview;
+  }
+  async function readHistoryGap($, id, page, generation) {
+    const gap = page.historyGap;
+    if (!gap || page.historyGapReading) return;
+    if (gap.misses >= HISTORY_GAP_PROBE_LIMIT) { page.historyGap = null; return; }
+    const current = () => state.opened && state.selected === id && state.generation === generation && page.historyGap === gap;
+    page.historyGapReading = true;
+    try {
+      const result = await bridge($, 'ui_history', { target: id, cursor: gap.cursor, limit: 100, character_budget: 32000, fold_turns: true, request_budget: 6 });
+      if (!current()) return;
+      if (result.error || result.offline || !Array.isArray(result.entries)) { gap.misses++; return; }
+      const position = entry => page.livePositions.get(entryKey(entry));
+      const left = page.livePositions.get(gap.leftKey);
+      const rightFloor = page.livePositions.get(gap.rightFloorKey);
+      if (left === undefined || rightFloor === undefined) { page.historyGap = null; return; }
+      const hasLiveSuffix = !gap.seam && page.live.findLastIndex(nativeGapAnchor) > rightFloor;
+      const batch = collectHistoryGap(gap, result, { left, rightFloor, hasLiveSuffix, position });
+      if (batch?.done) page.historyGap = null;
+      if (!batch?.entries?.length) return;
+      if (batch.before) {
+        const seam = page.live[position(batch.before)];
+        if (!seam) { page.historyGap = null; return; }
+        batch.entries.push(seam);
+      }
+      const reading = !page.followTail && !page.navigationRequest && !page.navigationOwner && !page.windowAnchor && page.renderedWindow;
+      if (!mergeLive(page, batch.entries, true, batch.turns)) return;
+      if (reading) retainLiveReadingWindow(page, reading);
+      if (canFollowLive(page)) await requestTail($, id);
+      else await invalidate($);
+    } catch {
+      // The next revision poll can retry within the same bounded repair.
+      if (current()) gap.misses++;
+    } finally { page.historyGapReading = false; }
   }
   function prefetchHistory($, id) {
     const page = pageFor(id), cursor = page.cursor, cursorKey = JSON.stringify(cursor);
@@ -1827,6 +1962,7 @@ export function registerUI(on) {
     const movement = desktop ? desktopMovement(e, fromCommit && Math.abs(originOffset - viewportOffset) > 2 ? nativeTarget.offset : viewportOffset, oldGeometry) : e.by;
     if (desktop && owner) {
       if (!movement) return next(e);
+      owner.resumeTail = false;
       if (fromCommit) page.scroller.consumeNativeTarget();
       const reversing = Math.sign(movement) !== owner.direction;
       if (owner.staged) {
@@ -1916,7 +2052,9 @@ export function registerUI(on) {
       const sameFrame = samePaneGeometry(prior, e);
       // Native clamping during the window swap also arrives as person input.
       // Genuine wheel input from the measured viewport can cancel the jump.
-      const fromCurrent = sameFrame && Math.abs(originOffset - prior.offset) <= 2;
+      const startsAt = sample => sample && Math.abs(originOffset - sample.offset) <= 2 &&
+        (samePaneGeometry(sample, e) || direction < 0 && !atBottom);
+      const fromCurrent = startsAt(prior) || startsAt(tail.target);
       if (desktop ? !fromCurrent : !tail.sample || !sameFrame && (direction >= 0 || atBottom)) return next(e);
     }
     // Desktop reports content growth/resizing as person scrolls even when the
@@ -2170,7 +2308,7 @@ export function registerUI(on) {
       return {};
     }
     if (e.element === `codex_navigation_sync_${state.selected}` && e.data?.action === 'tail') {
-      await revealTail($, state.selected, e.data.token, true);
+      await revealTail($, state.selected, e.data.token, e.data.frame ?? 0);
       return {};
     }
     if (e.element === `codex_navigation_sync_${state.selected}` && e.data?.action === 'navigate') {
@@ -2181,7 +2319,7 @@ export function registerUI(on) {
       // callbacks can lose their originating registration after it returns,
       // which would suppress all our scroll observers. Keep this frame alive
       // until both measurements complete; never run a probe from a timer.
-      await browseHistory($, state.selected, request.direction);
+      await browseHistory($, state.selected, request);
       if (request.resumeTail && page.scrollGeneration === request.scrollGeneration && state.generation === request.generation && !page.followTail) {
         const view = drawnWindow(page);
         if (view.start + view.entries.length === view.total) {
@@ -2761,8 +2899,13 @@ function renderPane($, e, next) {
     const historyEnd = Box({ key: `codex_history_end_${id}`, height: 1, children: [] });
     const timeline = rows => Box({ key: `codex_timeline_${id}`, flexDirection: 'column', rowGap: e.surface === 'desktop' ? 1 : 'md', minWidth: 0, ...(fillPane ? { flexGrow: 1 } : {}), children: rows });
     const exposure = page.bandExposure;
+    const tailRequest = page.tailRequest;
+    if (e.surface === 'desktop' && tailRequest?.placement === 'jump' && tailRequest.frame?.timeline !== page.timeline) {
+      page.tailMarkerToken = tailRequest.frame ? ++navigationSequence : tailRequest.token;
+      tailRequest.frame = { token: page.tailMarkerToken, timeline: page.timeline };
+    }
     const navigationProps = { token: page.navigationRequest?.ready ? page.navigationRequest.token : 0, attempt: page.navigationRequest?.attempt || 0,
-      tailToken: page.tailRequest?.token || 0, tailAttempt: page.tailRequest?.attempt || 0,
+      tailToken: tailRequest?.token || 0, tailAttempt: tailRequest?.attempt || 0, tailFrame: tailRequest?.frame?.token || 0,
       exposure: exposure ? `${exposure.token}/${exposure.attempt}` : '' };
     const tailMarker = Box({ position: 'absolute', bottom: 0, left: 0, width: 1, height: 0, overflow: 'hidden', children: [Button({ key: tailKey(id, page.tailMarkerToken), plain: true, label: '·', onPress: () => {} })] });
     const jumpNode = jumpControl('viewport');
@@ -2879,7 +3022,7 @@ function renderPane($, e, next) {
       if (first && first.start <= anchor) retained = { start: first.start, end: anchor + 1 };
     }
     const maxCoreEntries = useBands ? Math.min(Math.floor(RAW_WINDOW_LIMIT * 0.7), RAW_WINDOW_LIMIT - (heldUpper?.count ?? 0)) : RAW_WINDOW_LIMIT;
-    const plan = planHistoryWindow({ groups, renderGroup, retained, direction: page.adding?.direction ?? (retained ? 1 : -1), anchor: anchor >= 0 ? anchor : undefined, shellCost, limit: coreLimit, maxEntries: maxCoreEntries, shift: !!page.adding });
+    const plan = planHistoryWindow({ groups, renderGroup, retained, direction: page.adding?.direction ?? (retained || !page.followTail ? 1 : -1), anchor: anchor >= 0 ? anchor : undefined, shellCost, limit: coreLimit, maxEntries: maxCoreEntries, shift: !!page.adding });
     // Expanding several retained groups can increase their combined cost. Keep
     // every retained boundary and apply the existing content pager to the
     // largest representations rather than evicting a message being read.
@@ -3001,7 +3144,10 @@ function renderPane($, e, next) {
         // Opening a disclosure often introduces a lower neighbour. Keep the
         // existing upper lane's budget while its visible prefix is held.
         const holdingDisclosure = pinned || page.disclosurePrefix?.key === page.windowAnchor && page.windowAnchor;
-        const shared = upper && hasLater && !holdingDisclosure ? historyCoreLimit(cost, paneLimit) : paneLimit;
+        // A live append can introduce a lower lane while the older lane itself
+        // is under the reader. Keep its resident rows until the reader leaves.
+        const readingUpper = upper && !page.followTail && frame.groups?.length && state.scroll.get(id) < frame.rows;
+        const shared = upper && hasLater && !holdingDisclosure && !readingUpper ? historyCoreLimit(cost, paneLimit) : paneLimit;
         const result = historyBand({ records, render: renderGroup, cost, limit: shared, remaining, direction });
         cost = result.cost; remaining = result.remaining;
         const mounted = pinned ? [...result.groups, upperSummary] : result.groups;
@@ -3029,7 +3175,9 @@ function renderPane($, e, next) {
         // filled even if Markdown is still mounting or has no visible text.
         const gapRows = Math.max(0, cells.length - 1) * bandSeamRows;
         const messagePadding = mounted.filter(group => ['agentMessage', 'plan', 'userMessage', 'parentMessage', 'directUserMessage'].includes(group.group.type)).length;
-        if (!upper && bandCore?.align === 'start') frame.open = true;
+        // Growing the lane below a stationary reader does not move their
+        // prefix. Let its first size report expose those rows before a wheel.
+        if (!upper && (!page.followTail && !page.adding || bandCore?.align === 'start')) frame.open = true;
         frame.rows ??= upper && bandCore ? bandCore.prefixRows ?? 0 : Math.min(bodyRows * 2, Math.max(1, Math.floor(gapRows + messagePadding)));
         if (upper) page.bandCanMerge = true;
         const name = upper ? 'above' : 'below';
@@ -3075,7 +3223,7 @@ function renderPane($, e, next) {
       // reuses those portal slots by ordinal, even when the Box keys match.
       const upper = hasEarlier || upperSummary ? band(-1) : null;
       const lower = hasLater ? band(1) : null;
-      if (lower && page.lowerBand.open && page.lowerBand.groups.at(-1)?.end === view.total) hasLater = false;
+      if (lower && reachesTail(page, { ...view, timeline: all })) hasLater = false;
       if (upper || lower) {
         const originalCore = contentTimeline;
         if (upper) {
