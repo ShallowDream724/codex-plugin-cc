@@ -46,9 +46,10 @@ export async function requestBridge($, operation, args = {}, extras = {}) {
   if (stateDir) env.CODEX_SUBAGENTS_STATE_DIR = stateDir;
   if (codex) env.CODEX_SUBAGENTS_CODEX_COMMAND = codex;
   if (settingsOverride || settingsJson) env.CODEX_SUBAGENTS_SETTINGS = settingsOverride || settingsJson;
+  const timeoutMs = operation === 'wait' ? 45000 : operation === 'relay_presence' ? 5000 : 240000;
   const run = async body => {
     const result = await $.process.run([node, `${$.plugin.root}/runtime/bridge.mjs`], {
-      cwd, env, timeoutMs: operation === 'wait' ? 45000 : 240000,
+      cwd, env, timeoutMs,
       stdin: JSON.stringify({ owner, cwd, ...body }),
     });
     try { return JSON.parse(result.stdout); }

@@ -300,6 +300,17 @@ test('activity summaries expose persistent context origins without guessing miss
   store.close();
 });
 
+test('activity summaries expose the native thread ID independently of the agent ID', async t => {
+  const { controller, store } = fixture();
+  t.after(() => store.close());
+  const listed = store.list().agents[0];
+  assert.equal(listed.agent_id, 'a');
+  assert.equal(listed.thread_id, 'root');
+  assert.equal(store.revision({ target: 'a' }).agent.thread_id, 'root');
+  assert.equal((await store.history({ target: 'a', limit: 1 })).agent.thread_id, 'root');
+  assert.equal(store.summary({ ...controller.agents.get('a'), threadId: undefined }).thread_id, null);
+});
+
 test('history uses owned native thread and bounded deferred pages', async () => {
   const { store, requests } = fixture();
   await assert.rejects(() => store.history({ target: 'foreign' }), /Unknown/);

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile, readdir, rm } from 'node:fs/promises';
+import { access, readFile, readdir, rm } from 'node:fs/promises';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
@@ -11,6 +11,10 @@ import { createBroker } from './broker.mjs';
 import { DiskReceipts } from './receipts.mjs';
 import { DeliveryStore } from './delivery.mjs';
 import { ActivityStore } from './activity.mjs';
+import { DelegationStore } from './delegations.mjs';
+import { ClaudeRelayStore, hasQueuedClaudeRelays } from './claude-relay.mjs';
+import { createClaudeRouting, recordClaudePresence } from './claude-routing.mjs';
+import { verifyClaudeMessagingGrant } from './claude-messaging.mjs';
 import { loadSettings } from './settings.mjs';
 import { ownerDirectory, ensureDirectory, readJson, writeJson, acquireOwnedLock } from './storage.mjs';
 import { postLoopbackJson } from './loopback-http.mjs';
@@ -164,6 +168,7 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
   const endpointPath = join(directory, 'endpoint.json');
   const token = randomBytes(32).toString('hex');
   const idle = createIdleLease();
+  const unused = createIdleLease();
   const ready = () => !shuttingDown && listening && client?.ready === true && !controller?.closed && !controller?.closing;
   const assertConnected = () => { if (shuttingDown || !client?.ready) throw new Error('App-server closed during helper initialization.'); };
   const shutdown = () => {
@@ -203,7 +208,13 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
     client.on('closed', () => { if (!shuttingDown) void shutdown().catch(() => exit(1)); });
     await client.start();
     assertConnected();
-    controller = controllerFactory ? controllerFactory(client) : new AgentController({ client, statePath: join(directory, 'agents.json') });
+    const base = dirname(directory);
+    const delegations = new DelegationStore({ owner, base });
+    const relay = await ClaudeRelayStore.open(join(directory, 'claude-relay'));
+    const notes = await DiskReceipts.open(join(directory, 'coordination-receipts'));
+    const routing = createClaudeRouting({ owner, base, delegations, relay, receipts: notes, controller: () => controller });
+    controller = controllerFactory ? controllerFactory(client) : new AgentController({ client, statePath: join(directory, 'agents.json'), owner, delegations,
+      sendClaudeMessage: routing.send, getClaudeMessageStatus: routing.status });
     controller.on('controllerError', error => {
       void writeJson(join(directory, 'startup-error.json'), { at: Date.now(), message: `Agent state could not be saved: ${error.message}` })
         .finally(() => shutdown()).catch(() => exit(1));
@@ -212,12 +223,16 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
     assertConnected();
     const receiptStore = await DiskReceipts.open(join(directory, 'receipts'), { legacyPath: join(directory, 'receipts.json') });
     activity = ActivityStore.attach(client, controller, receiptStore);
-    const deliveryStore = await DeliveryStore.open({ directory: join(directory, 'deliveries'), controller });
+    const deliveryStore = await DeliveryStore.open({ directory: join(directory, 'deliveries'), controller, onRetained: routing.retained });
     assertConnected();
-    server = brokerFactory({ controller, token, receiptStore, deliveryStore, activity, requiredProtocol: PROTOCOL,
+    server = brokerFactory({ controller, token, receiptStore, deliveryStore, activity, relay, routing,
+      verifyCoordinationGrant: (grant, tool) => verifyClaudeMessagingGrant(directory, grant, tool), requiredProtocol: PROTOCOL,
       getHealth: () => ({ ready: ready(), ...signature,
         active: controller.hasActiveWork?.() ?? [...(controller.agents?.values() || [])].some(agent => ['starting', 'running', 'waiting', 'compacting', 'recovering', 'unknown'].includes(agent.status)) }),
-      onActivity: () => { idle.touch(); }, onShutdown: shutdown });
+      onActivity: op => {
+        idle.touch();
+        if (!['observe', 'relay_finish', 'confirm', 'release'].includes(op)) unused.touch();
+      }, onShutdown: shutdown });
     await new Promise((done, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', done); });
     listening = true;
     assertConnected();
@@ -225,7 +240,10 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
     assertConnected();
     // Host-lease expiry intentionally cleans up owned work after the host is
     // gone. Build upgrades use the separate, active-work-safe idle_shutdown.
-    lease = setInterval(() => { if (idle.expired()) void shutdown().catch(() => exit(1)); }, 10000);
+    lease = setInterval(() => {
+      if (idle.expired()) { void shutdown().catch(() => exit(1)); return; }
+      if (unused.expired()) void server.stopIfIdle?.(0).catch(() => {});
+    }, 10000);
   } catch (error) {
     failure = error;
     await writeJson(join(directory, 'startup-error.json'), { at: Date.now(), message: error.message }).catch(() => {});
@@ -247,6 +265,15 @@ export async function main(argv = process.argv.slice(2)) {
     return { error: { code: 'context_export_failed', message: 'Claude uses an HTTP proxy. Include 127.0.0.1 in NO_PROXY for local context export, or use context_mode none with a task summary.' } };
   }
   const dir = ownerDirectory(body.owner);
+  if (body.operation === 'relay_presence') {
+    if (body.args?.check_registration && !await readJson(join(dir, 'claude-presence.json'), null)) {
+      try { await access(join(dir, 'agents.json')); }
+      catch (error) { if (error.code === 'ENOENT') return { registered: false }; throw error; }
+    }
+    await recordClaudePresence(dir, body.args);
+    return { registered: true };
+  }
+  if (body.operation === 'observe' && body.args?.presence) await recordClaudePresence(dir, body.args.presence, true);
   const endpointPath = join(dir, 'endpoint.json');
   const existing = await probe(endpointPath);
   if (body.operation === 'ui_interrupt_all' && !existing) {
@@ -254,15 +281,26 @@ export async function main(argv = process.argv.slice(2)) {
     if (await readJson(endpointPath, null) || await lockExists('service') || await lockExists('starting')) return { error: { code: 'action_status_unknown', message: 'The session helper cannot be reached; agent status is unconfirmed.' } };
     return { offline: true, results: [] };
   }
+  if (!existing && ['observe', 'ack', 'confirm', 'release', 'shutdown'].includes(body.operation)
+    && !(body.operation === 'observe' && body.args?.relay && await hasQueuedClaudeRelays(join(dir, 'claude-relay')))) return { offline: true, agents: [], events: [] };
   let endpoint = body.operation === 'shutdown' ? existing?.endpoint : compatible(existing, await runtimeSignature());
   if (body.operation === 'ui_detail' && body.args?.copy !== undefined && !endpoint) {
     return { error: { code: 'copy_source_unavailable', message: 'The session helper is unavailable for reading the full content.' } };
   }
   if (body.operation === 'ui_interrupt_all' && !endpoint) return { error: { code: 'helper_restart_required', message: 'The running session helper is incompatible; agent status is unconfirmed.' } };
-  if (!existing && ['observe', 'ack', 'confirm', 'release', 'shutdown'].includes(body.operation)) return { offline: true, agents: [], events: [] };
   endpoint ||= await ensureBroker(body.owner, body.cwd || process.cwd());
   try {
-    const result = await call(endpoint, body, body.operation === 'wait' ? 35000 : 150000);
+    const timeout = body.operation === 'wait' ? 35000 : 150000;
+    let result;
+    try { result = await call(endpoint, body, timeout); }
+    catch (error) {
+      if ((error.code ?? error.cause?.code) !== 'ECONNREFUSED') throw error;
+    }
+    if ((!result || result.error?.code === 'helper_restarting') && !['shutdown', 'observe', 'release', 'confirm'].includes(body.operation)) {
+      endpoint = await ensureBroker(body.owner, body.cwd || process.cwd());
+      result = await call(endpoint, body, timeout);
+    }
+    if (!result) return { offline: true, events: [] };
     if (body.operation === 'reserve_context' && !result.error) return { port: endpoint.port, ticket: result.ticket };
     return result;
   }

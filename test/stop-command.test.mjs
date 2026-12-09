@@ -15,7 +15,11 @@ async function setup(respond) {
     clock: { every: () => ({ cancel() {} }) },
     prompt: { submit() { throw new Error('Stop must never invoke the model'); } },
     process: { run: async (_argv, options) => {
-      const request = JSON.parse(options.stdin); calls.push(request);
+      const request = JSON.parse(options.stdin);
+      if (request.operation === 'relay_presence' && request.args.check_registration) {
+        return { stdout: JSON.stringify({ registered: false }), exitCode: 0 };
+      }
+      calls.push(request);
       return { stdout: JSON.stringify(await respond(request)), exitCode: 0 };
     } },
   };

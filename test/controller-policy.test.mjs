@@ -8,6 +8,8 @@ import { AgentController } from '../runtime/agents.mjs';
 import { externalClientTools, loadGuidance, resolveNativeDefault } from '../runtime/roles.mjs';
 import { loadSettings } from '../runtime/settings.mjs';
 import { parentNotificationTool } from '../runtime/parent-notification.mjs';
+import { claudeMessagingScope } from '../runtime/claude-messaging.mjs';
+import { DelegationStore } from '../runtime/delegations.mjs';
 
 const UUID = '12345678-1234-1234-1234-123456789abc';
 test('unknown settings are rejected instead of silently applying defaults', () => {
@@ -90,8 +92,8 @@ test('adoption reports unavailable original-client tools only when present in kn
     const result = await c.dispatch('followup_task', { target: UUID, message: 'Continue' });
     assert.deepEqual(result.client_tools_unavailable, { status: 'known', tools: names });
     if (names.length) assert.match(result.limitations[0], /dynamic tools are unavailable here/);
-    assert.deepEqual(result.parent_notification, { status: 'unavailable', reason: 'native_tool_missing' });
-    assert.match(result.limitations.at(-1), /sidebar option to share the final reply/);
+    assert.equal(result.parent_notification, undefined);
+    assert.equal(result.limitations?.length ?? 0, names.length ? 1 : 0);
   }
 });
 
@@ -100,6 +102,7 @@ test('adoption restores the plugin notification tool and rejects foreign namesak
   const file = path.join(dir, 'thread.jsonl');
   const { type, ...legacyTool } = parentNotificationTool;
   legacyTool.description = 'Send a necessary coordination message to Claude without waiting for a reply.';
+  legacyTool.inputSchema = { type: 'object', properties: { message: { type: 'string' } }, required: ['message'], additionalProperties: false };
   for (const pluginTool of [parentNotificationTool, legacyTool, null]) {
     const { client, c } = await setup(t);
     const foreignTool = { ...parentNotificationTool, description: 'A different client’s operation' };
@@ -108,7 +111,7 @@ test('adoption restores the plugin notification tool and rejects foreign namesak
     await writeFile(file, JSON.stringify(meta) + '\n');
     client.handler = method => method === 'thread/read' ? { thread: { id: UUID, cwd: '/native', path: file, status: { type: 'idle' } } } : undefined;
     const agent = await c.dispatch('followup_task', { target: UUID, message: 'Continue' });
-    assert.equal(agent.parent_notification.status, pluginTool ? 'available' : 'unavailable');
+    assert.equal(agent.parent_notification, undefined);
     assert.deepEqual(agent.client_tools_unavailable.tools, pluginTool ? ['foreign.notify_parent'] : ['notify_parent', 'foreign.notify_parent']);
     const params = { threadId: UUID, turnId: agent.turn_id, tool: 'notify_parent' };
     await c.serverRequest({ id: 1, method: 'item/tool/call', params: { ...params, namespace: 'foreign', arguments: { message: 'Foreign client text' } } });
@@ -118,6 +121,49 @@ test('adoption restores the plugin notification tool and rejects foreign namesak
     assert.deepEqual(c.eventsAfter(0).filter(event => event.message === 'Parent report').map(event => event.turn_id), pluginTool ? [agent.turn_id] : []);
     assert.doesNotMatch(JSON.stringify(c.eventsAfter(0)), /Foreign client text/);
   }
+});
+
+test('adopting legacy notify_parent provisions full reply routing alongside the original Codex thread', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'adopt-legacy-routing-'));
+  const original = process.env.CODEX_SUBAGENTS_STATE_DIR;
+  process.env.CODEX_SUBAGENTS_STATE_DIR = dir;
+  t.after(async () => {
+    if (original === undefined) delete process.env.CODEX_SUBAGENTS_STATE_DIR;
+    else process.env.CODEX_SUBAGENTS_STATE_DIR = original;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const owner = 'current-claude-chat';
+  const delegations = new DelegationStore({ owner, base: dir });
+  const previous = new DelegationStore({ owner: 'previous-claude-chat', base: dir });
+  const old = await previous.prepare({ threadId: UUID, requestId: 'previous-task', message: 'Previous task' });
+  await previous.accept({ threadId: UUID, ref: old.ref });
+  const file = path.join(dir, 'legacy-thread.jsonl');
+  const legacy = { name: 'notify_parent', description: 'Send a necessary coordination message to Claude without waiting for a reply.',
+    inputSchema: { type: 'object', properties: { message: { type: 'string' } }, required: ['message'], additionalProperties: false } };
+  await writeFile(file, `${JSON.stringify({ type: 'session_meta', payload: { id: UUID, dynamic_tools: [legacy] } })}\n`);
+  const client = new Client(), sent = [];
+  const controller = new AgentController({ client, owner, delegations, sendClaudeMessage: async args => { sent.push(args); return { status: 'queued' }; } });
+  t.after(() => controller.close());
+  let statusChecks = 0;
+  client.handler = (method, params) => {
+    if (method === 'thread/read') return { thread: { id: UUID, cwd: dir, path: file, status: { type: 'idle' } } };
+    if (method === 'mcpServerStatus/list') {
+      assert.deepEqual(params, { threadId: UUID, serverName: 'claude_messaging', detail: 'toolsAndAuthOnly' });
+      return { data: ++statusChecks === 1 ? [] : [{ name: 'claude_messaging', tools: { list_delegations: {}, notify_parent: {} } }] };
+    }
+  };
+  const current = await controller.dispatch('followup_task', { target: `codex://threads/${UUID}`, message: 'Current task' }, { requestId: 'current-task' });
+  const resume = client.calls.find(({ method }) => method === 'thread/resume');
+  const grant = resume.params.config['mcp_servers.claude_messaging'].env.CODEX_SUBAGENTS_COORDINATION_GRANT;
+  assert.deepEqual(claudeMessagingScope(grant), { threadId: UUID, tools: ['list_delegations', 'notify_parent'] });
+  assert.equal(current.client_tools_unavailable.tools.length, 0);
+  assert.equal(current.limitations, undefined);
+  assert.notEqual(current.delegation_ref, old.ref);
+  await controller.handleCoordinationTool({ transport: 'mcp', threadId: UUID, turnId: current.turn_id, tool: 'notify_parent', arguments: { message: 'Update for original Claude', reply_to: old.ref }, requestId: 'reply-old-task' });
+  assert.equal(sent[0].ref, old.ref);
+  assert.equal(statusChecks, 2);
+  assert.equal(client.calls.filter(({ method }) => method === 'thread/unsubscribe').length, 1);
+  assert.equal(client.calls.some(({ method }) => method === 'thread/start'), false);
 });
 
 test('unmatched UUID read failures explain session scope without diagnosing a fork', async t => {
@@ -284,7 +330,7 @@ test('permission modes and default role use explicit protocol settings', async t
     assert.equal(start.approvalPolicy, 'on-request'); assert.equal(start.approvalsReviewer, reviewer); assert.equal(start.sandbox, 'workspace-write');
     assert.equal(start.model, 'gpt-6-luna'); assert.equal(client.calls.find(x => x.method === 'turn/start').params.effort, 'medium');
     assert.equal(start.config.model_reasoning_effort, 'medium');
-    assert.deepEqual(start.dynamicTools, []); assert.equal(start.config['features.multi_agent_v2'], false); assert.equal(start.config['features.image_generation'], false);
+    assert.deepEqual(start.dynamicTools.map(tool => tool.name), ['notify_parent', 'list_delegations']); assert.equal(start.config['features.multi_agent_v2'], false); assert.equal(start.config['features.image_generation'], false);
     await assert.rejects(spawn({ role: 'default', model: 'other' }), /role default/);
     client.finish(a); c.find(a.id).loaded = false;
     await c.dispatch('followup_task', { target: a.id, message: 'continue' });

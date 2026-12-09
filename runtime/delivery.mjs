@@ -5,7 +5,8 @@ import { DiskReceipts, MemoryReceipts, requestFingerprint } from './receipts.mjs
 import { readJson, writeJson } from './storage.mjs';
 import { isCompactionStatus, isUserSend, restoreParentEvents } from './event-routing.mjs';
 
-const INTERNAL_EVENT_FIELDS = new Set(['turn_id', 'turnId', 'thread_id', 'threadId', 'source_thread_id', 'item_id', 'itemId']);
+const INTERNAL_EVENT_FIELDS = new Set(['turn_id', 'turnId', 'thread_id', 'threadId', 'source_thread_id', 'item_id', 'itemId', 'delivery_mode', 'coordination_id']);
+const MERGEABLE_NOTE_FIELDS = new Set(['seq', 'agent_id', 'turn_id', 'name', 'kind', 'message', 'delivery_mode', 'coordination_id']);
 const BATCH_BYTES = 128 * 1024;
 
 // Keep the first item whole even if a single result exceeds the batch budget.
@@ -34,17 +35,19 @@ function needsModelDiagnostics(event) {
     && (event.available_models === undefined || event.available_models?.length === 0 && event.recovery_choices === undefined);
 }
 
-// An explicit note can repeat the final answer verbatim. Supersede it only
-// when both original entries are in this unclaimed batch for the same turn.
+// A final answer can carry earlier identical notes eligible for this batch.
+// Keep those notes in the journal until Claude retains the final answer.
 function repeatedFinalNotes(page) {
-  const finals = new Map(), notes = [];
+  const finals = new Map(), notes = new Map();
   for (let i = page.length - 1; i >= 0; i--) {
     const e = page[i];
     if (!e.agent_id || !e.turn_id) continue;
     const turn = JSON.stringify([e.agent_id, e.turn_id]);
-    if (e.kind === 'completed' && e.result) finals.set(turn, e.result);
-    else if (e.kind === 'message' && e.message && e.message === finals.get(turn)
-      && Object.keys(e).every(key => ['seq', 'agent_id', 'turn_id', 'name', 'kind', 'message'].includes(key))) notes.push(e.seq);
+    if (e.kind === 'completed' && e.result) finals.set(turn, e);
+    else if (e.kind === 'message' && e.message) {
+      const final = finals.get(turn);
+      if (final?.result === e.message && Object.keys(e).every(key => MERGEABLE_NOTE_FIELDS.has(key))) notes.set(e.seq, final.seq);
+    }
   }
   return notes;
 }
@@ -56,9 +59,10 @@ export function formatDeliveryEvent(event) {
 }
 
 export class DeliveryStore extends EventEmitter {
-  constructor({ controller, records = new MemoryReceipts(), statePath, leaseMs = 60000, actionFailureHoldMs = 5000, now = Date.now } = {}) {
+  constructor({ controller, records = new MemoryReceipts(), statePath, onRetained, leaseMs = 60000, actionFailureHoldMs = 5000, now = Date.now } = {}) {
     super();
     this.controller = controller; this.records = records; this.statePath = statePath;
+    this.onRetained = onRetained;
     this.leaseMs = leaseMs; this.now = now; this.lease = null; this.tail = Promise.resolve();
     this.actionFailureHoldMs = actionFailureHoldMs; this.actionFailureHolds = new Map();
   }
@@ -85,7 +89,7 @@ export class DeliveryStore extends EventEmitter {
     this.expireActionFailureHolds();
     this.actionFailureHolds.set(seq, this.now() + this.actionFailureHoldMs);
   }
-  claim({ channel = 'wait', toolUseId } = {}) {
+  claim({ channel = 'wait', toolUseId, includeQueued = false } = {}) {
     return this.serial(async () => {
       const captured = this.controller.eventsAfter(0);
       // Publication can precede its queued disk write. Do not deliver an event
@@ -105,6 +109,7 @@ export class DeliveryStore extends EventEmitter {
         const leased = new Set(record?.sequences);
         if (events.some(event => leased.has(event.seq))) return { busy: true };
       }
+      if (!includeQueued) events = events.filter(event => event.delivery_mode !== 'queue');
       // Page whole events, never truncate their content or drop an unconfirmed result.
       let page = wholeEventBatch(events);
       if (this.controller.enrichModelFailureEvent && page.some(needsModelDiagnostics)) {
@@ -114,23 +119,22 @@ export class DeliveryStore extends EventEmitter {
         page = wholeEventBatch(page.filter(event => retained.has(event.seq)));
         events = events.filter(event => retained.has(event.seq));
       }
-      const repeated = repeatedFinalNotes(page);
-      if (repeated.length) {
-        await this.controller.ackSequences(repeated);
-        const pending = new Set(this.controller.eventsAfter(0).map(e => e.seq));
-        page = page.filter(e => pending.has(e.seq));
-        events = events.filter(e => pending.has(e.seq));
-      }
       if (!page.length) {
         this.lease = null; await this.saveLease();
         return actionResponsePending ? { busy: true, actionResponsePending } : { events: [] };
       }
-      const selected = page.map(event => projectDeliveryEvent(formatDeliveryEvent(event))), id = randomUUID();
+      const repeated = repeatedFinalNotes(page);
+      const mergedSequences = {};
+      for (const [note, final] of repeated) (mergedSequences[final] ??= []).push(note);
+      const selected = page.filter(event => !repeated.has(event.seq)).map(event => projectDeliveryEvent(formatDeliveryEvent(event))), id = randomUUID();
+      const notes = page.filter(event => event.coordination_id).map(event => [event.seq, event.coordination_id]);
       await this.records.put(id, { status: 'issued', channel, toolUseId, sequences: selected.map(event => event.seq),
+        ...(repeated.size ? { mergedSequences } : {}),
+        ...(notes.length ? { noteIds: Object.fromEntries(notes) } : {}),
         hashes: Object.fromEntries(selected.map(event => [event.seq, requestFingerprint('event', event)])), acknowledged: [] });
       this.lease = { id, expiresAt: this.now() + this.leaseMs };
       await this.saveLease();
-      return { events: selected, delivery_id: id, more: events.length > selected.length };
+      return { events: selected, delivery_id: id, more: events.length > page.length };
     });
   }
   renew(id) {
@@ -167,7 +171,11 @@ export class DeliveryStore extends EventEmitter {
           if (mismatches.length) rejected.push({ delivery_id: id, sequences: mismatches });
           sequences = sequences.filter(seq => matched.has(seq));
         }
-        await this.controller.ackSequences(sequences);
+        const retained = sequences.flatMap(seq => [seq, ...(record.mergedSequences?.[seq] ?? [])]);
+        for (const seq of retained) {
+          if (record.noteIds?.[seq]) await this.onRetained?.(record.noteIds[seq]);
+        }
+        await this.controller.ackSequences(retained);
         const acknowledged = [...new Set([...(record.acknowledged ?? []), ...sequences])];
         await this.records.put(id, acknowledged.length === record.sequences.length ? { status: 'acknowledged' } : { ...record, acknowledged });
         if (this.lease?.id === id) { this.lease = null; await this.saveLease(); }

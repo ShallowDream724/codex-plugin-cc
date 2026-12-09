@@ -8,6 +8,7 @@ import path from 'node:path';
 import { AgentController } from '../runtime/agents.mjs';
 import { prepareAttachments } from '../runtime/attachments.mjs';
 import { ActivityStore } from '../runtime/activity.mjs';
+import { DelegationStore } from '../runtime/delegations.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 class MockClient extends EventEmitter {
@@ -66,6 +67,118 @@ test('spawn task action uses its exact first turn even when native completion pr
     const task = entries.find(entry => entry.type === 'parentMessage'), native = entries.find(entry => entry.id === 'native-user');
     assert.equal(task.turn_id, 'first-turn'); assert.equal(native.turn_id, task.turn_id);
     assert.equal(task.data.text, 'Initial task'); assert.equal(native.preview, task.data.text);
+  }
+});
+
+test('registered Claude messages get stable references without changing the displayed input', async t => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'agent-delegations-')); t.after(() => rm(base, { recursive: true, force: true }));
+  const delegations = new DelegationStore({ owner: 'claude-chat', base });
+  const sent = [];
+  const { client, controller } = await setup(t, { delegations, sendClaudeMessage: async message => {
+    sent.push(message);
+    return { status: 'queued', message_id: 'message-1' };
+  }, getClaudeMessageStatus: async args => {
+    assert.deepEqual(args, { threadId: 'thread-1', id: 'message-1' });
+    return { status: 'sent', message_id: 'message-1' };
+  } });
+  const activity = ActivityStore.attach(client, controller); t.after(() => activity.close());
+  const raw = 'Review the existing code.\n\nKeep this text exact.  ';
+  let earlyMcp;
+  client.handler = (method, params) => {
+    if (method === 'turn/start') {
+      const turn = { id: 'first-turn', status: 'inProgress' };
+      const scope = { threadId: params.threadId, turnId: turn.id };
+      client.note('turn/started', { threadId: params.threadId, turn });
+      client.note('item/completed', { ...scope, item: { id: 'native-input', type: 'userMessage', content: params.input } });
+      client.ask('early-notify', 'item/tool/call', { ...scope, tool: 'notify_parent', arguments: { message: 'An early update' } });
+      earlyMcp = controller.handleCoordinationTool({ ...scope, tool: 'notify_parent', arguments: { message: 'An early MCP update' }, requestId: 'early-mcp-notify', transport: 'mcp' });
+      return { turn };
+    }
+  };
+  const a = await controller.dispatch('spawn_agent', { cwd: '/work', context_mode: 'none', message: raw }, { requestId: 'original-action' });
+  const stored = await delegations.prepare({ threadId: a.thread_id, requestId: 'original-action', message: raw });
+  assert.equal(a.delegation_ref, stored.ref);
+  assert.equal((await earlyMcp).status, 'queued');
+  assert.deepEqual(sent.map(item => [item.ref, item.delivery]), [[stored.ref, 'queue'], [stored.ref, 'queue']]);
+  assert.equal(client.replies[0].result.success, true);
+  const entries = activity.revision({ target: a.id }).entries;
+  const native = entries.find(entry => entry.id === 'native-input'), local = entries.find(entry => entry.type === 'parentMessage');
+  assert.equal(native.data.content[0].text, raw);
+  assert.equal(native.input_digest, local.input_digest);
+  assert.deepEqual(await controller.handleCoordinationTool({ threadId: a.thread_id, tool: 'list_delegations', arguments: { message_id: 'message-1' } }), { status: 'sent', message_id: 'message-1' });
+});
+
+test('Claude steering publishes confirmed references and private turns can explicitly message Claude', async t => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'agent-delegation-steer-')); t.after(() => rm(base, { recursive: true, force: true }));
+  const delegations = new DelegationStore({ owner: 'claude-chat', base });
+  const sent = [];
+  const { client, controller, spawn } = await setup(t, { owner: 'claude-chat', delegations, sendClaudeMessage: async message => {
+    sent.push(message);
+    return { status: 'queued' };
+  } });
+  const a = await spawn();
+  let acknowledge;
+  const steering = new Promise(resolve => {
+    client.handler = (method, params) => {
+      if (method === 'turn/steer') return new Promise(accept => { acknowledge = () => accept({ turnId: params.expectedTurnId }); resolve(params); });
+    };
+  });
+  const turn = { threadId: a.thread_id, turnId: a.turn_id };
+  const call = (tool, args, requestId) => controller.handleCoordinationTool({ ...turn, tool, arguments: args, requestId });
+  const pending = controller.dispatch('send_message', { target: a.id, message: 'Steer this work' }, { requestId: 'steer-action' });
+  const params = await steering;
+  const prepared = await delegations.prepare({ threadId: a.thread_id, requestId: 'steer-action', message: 'Steer this work' });
+  assert.match(params.input[0].text, new RegExp(prepared.ref));
+  assert.deepEqual((await call('list_delegations')).delegations.map(item => item.ref), [a.delegation_ref]);
+  await assert.rejects(call('notify_parent', { message: 'wait' }, 'wait'), { code: 'delegation_pending' });
+  acknowledge();
+  assert.equal((await pending).delegation_ref, prepared.ref);
+  await call('notify_parent', { message: 'Current task' }, 'current');
+  assert.equal(sent.at(-1).ref, prepared.ref);
+  const first = await call('list_delegations', { limit: 1 });
+  assert.equal(first.delegations[0].ref, first.next_cursor);
+  const next = await call('list_delegations', { limit: 1, cursor: first.next_cursor });
+  assert.equal(next.delegations.length, 1);
+  assert.notEqual(next.delegations[0].ref, first.next_cursor);
+  client.complete(); client.handler = undefined;
+  const stored = await controller.dispatch('send_message', { target: a.id, message: 'For later' }, { requestId: 'stored-action' });
+  assert.equal(stored.status, 'stored');
+  assert.notEqual(stored.delegation_ref, prepared.ref);
+  assert.equal(controller.view(controller.find(a.id)).delegation_ref, prepared.ref);
+  const privateTurn = await controller.dispatch('ui_send', { target: a.id, message: 'Private prompt', report_to_parent: true });
+  turn.turnId = privateTurn.turn_id;
+  await call('notify_parent', { message: 'Explicit report to the connected chat' }, 'default-private-recipient');
+  assert.equal(sent.at(-1).ref, undefined);
+  await call('notify_parent', { message: 'Selected report', reply_to: a.delegation_ref, delivery: 'steer' }, 'explicit');
+  assert.equal(sent.at(-1).ref, a.delegation_ref);
+  assert.equal(sent.at(-1).delivery, 'steer');
+  assert.equal(privateTurn.final_report_pending, true);
+});
+
+test('a restored delegation with a lost native reply requires the exact recorded input', async t => {
+  for (const matches of [false, true]) {
+    const base = await mkdtemp(path.join(os.tmpdir(), 'restore-delegation-')); t.after(() => rm(base, { recursive: true, force: true }));
+    const statePath = path.join(base, 'agents.json');
+    const delegations = new DelegationStore({ owner: 'claude-chat', base });
+    const { client, controller, spawn } = await setup(t, { statePath, delegations });
+    let body;
+    client.handler = (method, params) => {
+      if (method === 'turn/start') { body = params.input[0].text; throw new Error('Lost native reply'); }
+    };
+    await assert.rejects(spawn(), /Lost native reply/);
+    assert.deepEqual(await delegations.list('thread-1'), []);
+    await controller.close();
+    const resumed = new MockClient();
+    resumed.handler = method => {
+      if (method === 'thread/read') return { thread: { id: 'thread-1', status: { type: 'idle' } } };
+      if (method === 'thread/turns/list') return { data: [{ id: 'completed-turn', status: 'completed' }] };
+      if (method === 'thread/items/list') return { data: [{ turnId: 'completed-turn', item: { type: 'userMessage', content: [{ type: 'text', text: matches ? body : `${body} modified` }] } }] };
+    };
+    const restored = new AgentController({ client: resumed, statePath, delegations });
+    t.after(() => restored.close());
+    await restored.init();
+    assert.equal((await delegations.list('thread-1')).length, matches ? 1 : 0);
+    assert.equal(restored.snapshot().agents[0].status, matches ? 'completed' : 'interrupted');
   }
 });
 
@@ -320,20 +433,20 @@ test('selecting parent reporting shares only the marked private turn’s final a
   assert.equal(report.final_report_pending, true);
   assert.equal(activity.list().agents[0].turn_id, report.turn_id);
   assert.equal(activity.list().agents[0].final_report_pending, true);
-  client.ask('duplicate', 'item/tool/call', { threadId: agent.thread_id, turnId: report.turn_id, tool: 'notify_parent', arguments: { message: 'Do not send twice' } });
+  client.ask('coordination', 'item/tool/call', { threadId: agent.thread_id, turnId: report.turn_id, tool: 'notify_parent', arguments: { message: 'Explicit coordination' } });
   client.note('item/completed', { threadId: agent.thread_id, turnId: report.turn_id, item: { type: 'agentMessage', phase: 'commentary', text: 'Private commentary' } });
   client.note('item/completed', { threadId: agent.thread_id, turnId: report.turn_id, item: { type: 'agentMessage', phase: 'final_answer', delivery: null, text: 'Final report' } });
   client.note('item/completed', { threadId: agent.thread_id, turnId: report.turn_id, item: { type: 'agentMessage', phase: 'final_answer', delivery: 'async', text: 'Interim report' } });
   await tick();
-  assert.equal(client.replies.find(reply => reply.id === 'duplicate')?.result.success, false);
-  assert.deepEqual(controller.eventsAfter(), []);
+  assert.equal(client.replies.find(reply => reply.id === 'coordination')?.result.success, true);
+  assert.deepEqual(controller.eventsAfter().map(e => [e.kind, e.turn_id, e.message]), [['message', report.turn_id, 'Explicit coordination']]);
   client.complete(agent.thread_id, report.turn_id);
   assert.equal(activity.list().agents[0].final_report_pending, false);
-  assert.deepEqual(controller.eventsAfter().map(e => [e.kind, e.turn_id, e.result]), [['completed', report.turn_id, 'Final report']]);
+  assert.deepEqual(controller.eventsAfter().filter(e => e.kind === 'completed').map(e => [e.turn_id, e.result]), [[report.turn_id, 'Final report']]);
   const privateTurn = await controller.dispatch('ui_send', { target: agent.id, message: 'Unmarked message' });
   client.note('item/completed', { threadId: agent.thread_id, turnId: privateTurn.turn_id, item: { type: 'agentMessage', phase: 'final_answer', text: 'Unshared private final' } });
   client.complete(agent.thread_id, privateTurn.turn_id);
-  assert.equal(controller.eventsAfter().length, 1);
+  assert.equal(controller.eventsAfter().length, 2);
 });
 
 test('steering a private turn with parent reporting requires acknowledgement for that turn', async t => {
@@ -1140,7 +1253,6 @@ test('a restored old agent resumes once and runs repeated tasks on its existing 
     const current = await restored.dispatch(operation, { target: original.id, message: 'next task' });
     assert.equal(current.thread_id, original.thread_id);
     if (operation === 'ui_send') {
-      assert.equal(current.parent_notification.status, 'available');
       await restored.serverRequest({ id: 'resumed-notice', method: 'item/tool/call', params: {
         threadId: current.thread_id, turnId: current.turn_id, tool: 'notify_parent', arguments: { message: 'Report from resumed private turn' },
       } });

@@ -4,10 +4,10 @@ import { toolOutputText } from '../shared/tool-output.mjs';
 import { collectImages, sanitizeMedia } from '../shared/tool-media.mjs';
 import { materializeImage, pngDimensions } from './tool-media-files.mjs';
 import { RolloutMedia } from './rollout-media.mjs';
-import { parentNotificationCapability, parentReportPending } from './parent-notification.mjs';
+import { parentReportPending } from './parent-notification.mjs';
 import { orderWaits } from '../shared/activity-order.mjs';
 import { finalAnswer, finishedTurn, foldableTurn, inputItem, messagePhase, processItem } from '../shared/turn-history.mjs';
-import { claudeMessagePrefix, communication, safeBoundary } from '../shared/communication.mjs';
+import { claudeMessagePrefix, communication, safeBoundary, stripDelegationHeader } from '../shared/communication.mjs';
 import { fileChanges, fileChangeSummary, fileChangePage, fileChangeSource } from '../shared/file-changes.mjs';
 import { MAX_CLIPBOARD_LENGTH } from '../shared/clipboard.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -174,7 +174,7 @@ function removeGuidance(item, guidance) {
   }
   if (item.content[0]?.text?.startsWith(claudeMessagePrefix)) {
     const [first, ...rest] = item.content;
-    return { ...item, message_origin: 'parent', content: [{ ...first, text: first.text.slice(claudeMessagePrefix.length) }, ...rest] };
+    return { ...item, message_origin: 'parent', content: [{ ...first, text: stripDelegationHeader(first.text.slice(claudeMessagePrefix.length)) }, ...rest] };
   }
   const legacyCollaboration = 'Claude is your parent agent. When important design questions, disagreements or better approaches arise, discuss them before substantial implementation, briefly giving evidence, a recommendation and tradeoffs. Use request_user_input when an answer is needed before continuing; use notify_parent for consequential coordination, not routine progress. Your own subagents remain available.';
   const parentPrefixes = [guidance?.collaboration?.trim(), legacyCollaboration, 'Claude is your parent agent.'].filter(Boolean);
@@ -184,7 +184,7 @@ function removeGuidance(item, guidance) {
   let text = first.text.slice(wrapper.length + 2);
   const instructions = guidance?.default?.instructions?.trim();
   if (instructions && text.startsWith(instructions + '\n\n')) text = text.slice(instructions.length + 2);
-  return { ...item, message_origin: 'parent', content: [{ ...first, text }, ...rest] };
+  return { ...item, message_origin: 'parent', content: [{ ...first, text: stripDelegationHeader(text) }, ...rest] };
 }
 
 export class ActivityStore {
@@ -370,10 +370,10 @@ export class ActivityStore {
     if (!agent?.threadId || this.controller.threads.get(agent.threadId) !== agent) throw new Error('Agent thread is unavailable.');
     return agent;
   }
-  summary(a) { return { id: a.id, agent_id: a.id, name: (typeof a.name === 'string' && a.name.trim() ? a.name : a.threadName), status: a.status, activity: a.activity,
+  summary(a) { return { id: a.id, agent_id: a.id, thread_id: a.threadId ?? null, name: (typeof a.name === 'string' && a.name.trim() ? a.name : a.threadName), status: a.status, activity: a.activity,
     created_at_ms: a.createdAtMs ?? null, last_activity_at_ms: a.lastActivityAtMs ?? null,
     model: a.model, reasoning_effort: a.effort, context_source: a.contextSource ?? 'unknown',
-    turn_id: a.turnId ?? null, turn_origin: a.turnOrigin ?? 'parent', parent_notification: parentNotificationCapability(a), final_report_pending: parentReportPending(a),
+    turn_id: a.turnId ?? null, turn_origin: a.turnOrigin ?? 'parent', final_report_pending: parentReportPending(a),
     permissions_mode: this.controller.settings?.permissionsMode ?? null,
     context_used_tokens: Number.isSafeInteger(a.tokenUsage?.last?.totalTokens) && a.tokenUsage.last.totalTokens >= 0 ? a.tokenUsage.last.totalTokens : null,
     context_limit_tokens: Number.isSafeInteger(a.tokenUsage?.modelContextWindow) && a.tokenUsage.modelContextWindow > 0 ? a.tokenUsage.modelContextWindow : null,

@@ -1,9 +1,19 @@
 export const claudeMessagePrefix = '[Message from Claude]\n\n';
+export const claudeMessagingServer = 'claude_messaging';
+
+export function delegationInput(ref, message) {
+  return ref ? `[Claude delegation ${ref}]\n\n${message}` : message;
+}
+
+export function stripDelegationHeader(text) {
+  return text.replace(/^\[Claude delegation D[1-9][0-9]*\]\n\n/, '');
+}
 
 // Extract only messages sent by this agent, never nested agent state or tool output.
 export function communication(item, threadId) {
   if (!item || typeof item !== 'object') return null;
-  if (item.type === 'dynamicToolCall' && item.tool === 'notify_parent' && item.namespace == null) {
+  if (item.tool === 'notify_parent' && (item.type === 'dynamicToolCall' && item.namespace == null ||
+      item.type === 'mcpToolCall' && item.server === claudeMessagingServer)) {
     let args = item.arguments;
     if (typeof args === 'string') { try { args = JSON.parse(args); } catch { return null; } }
     return args && typeof args === 'object' && !Array.isArray(args) && typeof args.message === 'string'

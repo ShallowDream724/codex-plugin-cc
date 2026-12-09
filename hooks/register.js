@@ -3,6 +3,7 @@ import { WAIT_TOOL, EVENT_PREFIX, messageDeliveries, scanRetainedDeliveries, ret
 import { registerUI, observeUI, closeUI } from './ui.js';
 import { registerRows, showNoteFeedback } from './rows.js';
 import { configureBridge, requestBridge } from './bridge.js';
+import { startRelayHost, activateRelayHost, endRelayHost, publishRelayPresence, retryRelayWrites, dispatchRelay } from './relay.js';
 const OBJECT = { type: 'object' };
 const STR = { type: 'string' };
 const TARGET = { type: 'string', description: 'Agent ID from list_agents or spawn_agent.' };
@@ -32,6 +33,7 @@ const endedTurns = new Map();
 const busyTurns = new Map();
 const deliveries = new Map();
 const closedAgents = new Set();
+const relayHost = { session: undefined, receipts: new Map() };
 
 async function bridge($, operation, args = {}, extras = {}) {
   const restore = operation !== 'shutdown' ? recoveryEvidence : undefined;
@@ -134,6 +136,7 @@ async function handle($, e, next, operation) {
       if (waiters || queuedPrompt || [...deliveries.values()].some(delivery => delivery.channel === 'tool' && !delivery.confirmedEvents)) return { result: JSON.stringify({ waiting: true, ...(queuedPrompt ? { notificationPending: true, message: 'A Codex notification is queued for delivery.' } : {}), workersContinue: true }) };
       waiters++;
       try {
+        if (!next.signal?.aborted) await activateRelayHost($, relayHost);
         while (!next.signal?.aborted) {
           const result = await cancellableWait($, { timeout_ms: Math.min(25000, Math.max(0, deadline - Date.now())) }, next.signal);
           if (!result) break;
@@ -150,6 +153,7 @@ async function handle($, e, next, operation) {
     const args = toolArgs(e, operation);
     const context = operation === 'spawn_agent' && args.context_mode === 'available' ? await capture($, e) : undefined;
     if (operation === 'spawn_agent' && !args.cwd) args.cwd = await $.session.cwd();
+    await activateRelayHost($, relayHost);
     const response = await bridge($, operation, args, { requestId: e.tool_use_id, ui_summary: true, ...(context ? { context } : {}) });
     const { ui_summary, ...result } = response;
     // The summary travels with the action response, without another bridge or
@@ -167,24 +171,34 @@ async function handle($, e, next, operation) {
 }
 
 async function observe($, atBoundary = false, signal) {
-  if (!active || observing) return;
+  const session = relayHost.session?.registered !== false ? relayHost.session : undefined;
+  if ((!active && !session) || observing) return;
   const epoch = activityEpoch;
   observing = true;
   let reobserve = false;
   try {
     for (const [delivery_id, expected] of deliveries) {
-      if (expected.confirmedEvents) await confirm($, delivery_id, expected.confirmedEvents);
+      if (expected.confirmedEvents) await confirm($, delivery_id, expected.confirmedEvents).catch(() => {});
     }
+    retryRelayWrites($, relayHost);
     const pendingDelivery = notificationPending || deliveries.keys().next().value;
-    const deliver = !signal?.aborted && !pausedAfterStop && !waking && !waiters && !pendingDelivery && (!busyTurns.size || matchesBoundary(atBoundary));
+    const deliver = active && !signal?.aborted && !pausedAfterStop && !waking && !waiters && !pendingDelivery && (!busyTurns.size || matchesBoundary(atBoundary));
     const requests = deliver && !busyTurns.size ? wakePending : undefined;
-    const result = await bridge($, 'observe', { deliver, ...(pendingDelivery ? { lease_id: pendingDelivery } : {}), ...(requests ? { include_pending_requests: true } : {}) });
+    const include_queued = !busyTurns.size;
+    const result = await bridge($, 'observe', { deliver, include_queued,
+      ...(session && relayHost.session === session ? { relay: !pausedAfterStop && !signal?.aborted, presence: session.current } : {}),
+      ...(pendingDelivery ? { lease_id: pendingDelivery } : {}), ...(requests ? { include_pending_requests: true } : {})
+    });
+    if (result.relay) void dispatchRelay($, relayHost, result.relay, session, pausedAfterStop || signal?.aborted);
     if (result.offline) { if (epoch === activityEpoch) active = false; return; }
     if (result.error) return;
-    if (epoch === activityEpoch) await observeUI($, result);
+    if (epoch === activityEpoch) {
+      active = true;
+      await observeUI($, result);
+    }
     if (result.events?.length && result.delivery_id) {
       // Recheck after the async bridge: a tool wait may have started meanwhile.
-      if (signal?.aborted || pausedAfterStop || waking || waiters || notificationPending || deliveries.size || (busyTurns.size && !matchesBoundary(atBoundary))) { await release($, result.delivery_id); return; }
+      if (signal?.aborted || pausedAfterStop || waking || waiters || notificationPending || deliveries.size || (busyTurns.size && (include_queued || !matchesBoundary(atBoundary)))) { await release($, result.delivery_id); return; }
       const delivery = remember($, result, 'prompt');
       if (!delivery.events.length) { await release($, delivery.delivery_id); return; }
       notificationPending = result.delivery_id;
@@ -286,7 +300,8 @@ export function register(on, options = {}) {
   registerUI(on);
   registerRows(on);
   on('session.start', async ($, e, next) => {
-    active = true; activityEpoch++; // Observe existing helpers; never start one.
+    active = true; activityEpoch++;
+    const presence = startRelayHost($, relayHost);
     for (const tool of TOOLS) await $.tool.register(tool); // ToolSearch controls deferral.
     // Recover only retained deliveries in the current API window, once per startup.
     const retained = scanRetainedDeliveries(await $.session.messages({ as: 'api' }));
@@ -299,6 +314,7 @@ export function register(on, options = {}) {
     catch { /* A conflicting command does not prevent tool and clickable-row use. */ }
     try { await $.command.register({ name: 'codex-stop', description: 'Stop all Codex agents in this conversation', immediate: true }); }
     catch { /* Keep an existing command with the same name intact. */ }
+    await presence;
     return next(e);
   });
   on('session.append', { door: 'tool-result' }, async ($, e, next) => {
@@ -317,8 +333,11 @@ export function register(on, options = {}) {
     return result;
   });
   on('session.append', { door: 'prompt' }, handleAppend);
-  on('turn.start', ($, e, next) => {
-    if (!e.agentId) { pausedAfterStop = false; wakePending = undefined; busyTurns.set(e.turnId, undefined); }
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      pausedAfterStop = false; wakePending = undefined; busyTurns.set(e.turnId, undefined);
+      await publishRelayPresence($, relayHost, 'busy', e.turnId);
+    }
     return next(e);
   });
   on('turn.step', async function* ($, e, next) {
@@ -338,9 +357,11 @@ export function register(on, options = {}) {
     }
     return result;
   });
-  on('turn.complete', ($, e, next) => {
+  on('turn.complete', async ($, e, next) => {
     if (!e.agentId) {
       busyTurns.delete(e.turnId);
+      const running = [...busyTurns.keys()].at(-1);
+      const presence = publishRelayPresence($, relayHost, running ? 'busy' : 'idle', running ?? e.turnId);
       endedTurns.set(e.turnId, !e.isAborted && e.reason === 'answer');
       if (endedTurns.size > 64) endedTurns.delete(endedTurns.keys().next().value);
       if (e.isAborted || e.reason === 'aborted') {
@@ -351,15 +372,18 @@ export function register(on, options = {}) {
         const requests = wakeTurns.get(e.turnId);
         wakeTurns.delete(e.turnId);
         if (requests) wakePending = [...(wakePending || []), ...requests];
-        void observe($).catch(() => {});
       } else wakeTurns.delete(e.turnId);
+      await presence;
+      if (!e.isAborted && e.reason === 'answer') void observe($).catch(() => {});
     }
     return next(e);
   });
   on('session.end', async ($, e, next) => {
     closeUI();
-    if (active) await bridge($, 'shutdown').catch(() => {});
+    const shutdown = active;
     active = false; activityEpoch++;
+    await endRelayHost($, relayHost);
+    if (shutdown) await bridge($, 'shutdown').catch(() => {});
     return next(e);
   });
   on('tool.call', { tool: 'mcp__codex-subagents__spawn_agent' }, ($, e, next) => handle($, e, next, 'spawn_agent'));

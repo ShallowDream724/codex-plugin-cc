@@ -1,16 +1,17 @@
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { loadSettings, permissionParams } from './settings.mjs';
 import { loadGuidance, defaultRole, resolveNativeDefault, externalClientTools } from './roles.mjs';
-import { isParentNotificationCall, parentNotificationCapability, parentNotificationLimitation, parentNotificationTool, parentReportPending } from './parent-notification.mjs';
+import { isParentNotificationCall, isListDelegationsCall, listDelegationsTool, normalizeListDelegationsArgs, normalizeNotificationArgs, parentNotificationTool, parentNotificationTools, parentReportPending } from './parent-notification.mjs';
+import { claudeMessagingServer, withClaudeMessaging } from './claude-messaging.mjs';
 import { prepareAttachments, directUserInput } from './attachments.mjs';
-import { claudeMessagePrefix } from '../shared/communication.mjs';
+import { claudeMessagePrefix, delegationInput } from '../shared/communication.mjs';
 import { AUTOMATIC_TURN_EVENTS, agentPauseSummary, isCompactionStatus, isUserSend, restoreParentEvents } from './event-routing.mjs';
 import { ACTION_PREFLIGHT_FAILURE } from './receipts.mjs';
-import { answerFromItems, findOwnedTurn, readOwnedAnswer } from './turn-recovery.mjs';
+import { answerFromItems, delegationInputFingerprint, findOwnedTurn, hasDelegationInput, readOwnedAnswer } from './turn-recovery.mjs';
 import { MODEL_RECOVERY_TARGET_PREFIX, modelRecoveryDetails, modelRecoveryError, modelRecoveryOptions, pendingModelRecovery, providerModelUnavailable, readVisibleModels, replacementEffort, selectModelRecovery, unsupportedChatGPTLogin } from './model-recovery.mjs';
 
 const CONTINUE = 'Continue the existing task from the compacted context. Do not repeat completed work.';
@@ -24,6 +25,8 @@ const APPROVALS = new Set(['item/commandExecution/requestApproval', 'item/fileCh
 const object = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 const nonempty = (x) => typeof x === 'string' && x.trim().length > 0;
 const preflightFailure = error => Object.assign(error, { [ACTION_PREFLIGHT_FAILURE]: true });
+const coordinationError = (code, message) => Object.assign(new Error(message), { code });
+const delegationPending = () => coordinationError('delegation_pending', 'Codex is still confirming this delegation. Retry after the current message has been accepted.');
 const CONTEXT_SOURCES = new Set(['new', 'claude', 'codex', 'unknown']);
 function storedContextSource(a) {
   if (CONTEXT_SOURCES.has(a.contextSource)) return a.contextSource;
@@ -61,12 +64,16 @@ const configWithEffort = (config, effort) => nonempty(effort) ? { ...config, mod
 
 /** Owns directly-created Codex threads; never forwards nested agents or tool traces. */
 export class AgentController extends EventEmitter {
-  constructor({ client, statePath, settings, nativeRoleResolver = resolveNativeDefault, pauseConfirmationMs = USER_PAUSE_CONFIRMATION_MS } = {}) {
+  constructor({ client, statePath, settings, owner, delegations, sendClaudeMessage, getClaudeMessageStatus, nativeRoleResolver = resolveNativeDefault, pauseConfirmationMs = USER_PAUSE_CONFIRMATION_MS } = {}) {
     super();
     if (!client) throw new TypeError('client is required.');
     this.client = client;
     this.statePath = statePath;
     this.settings = loadSettings(settings);
+    this.owner = owner;
+    this.delegations = delegations;
+    this.sendClaudeMessage = sendClaudeMessage;
+    this.getClaudeMessageStatus = getClaudeMessageStatus;
     this.guidance = loadGuidance();
     this.nativeRoleResolver = nativeRoleResolver;
     this.adoptions = new Map();
@@ -139,7 +146,7 @@ export class AgentController extends EventEmitter {
       if ((legacyClose || legacyIdle) && !a.userPaused && a.turnOrigin !== 'user') a.parentContinuationPending = true;
       if (ACTIVE.has(a.status) || a.turnId || a.replacementAttempt || a.reconcileTurnId && a.status !== 'unknown' || legacyDisconnect) {
         // An unacknowledged start may still have the *previous* lastTurnId.
-        a.reconcileTurnId = a.turnId ?? a.reconcileTurnId ?? null;
+        a.reconcileTurnId = a.turnId ?? a.reconcileTurnId ?? a.pendingDelegationStart?.turnId ?? null;
         if (!a.userPaused && a.turnOrigin !== 'user') a.parentContinuationPending = true;
         if (a.userPaused) a.pauseReconcileTurnId = a.turnId ?? a.pauseReconcileTurnId;
         a.status = 'unknown'; a.turnId = null; a.activity = 'stale_pending';
@@ -174,7 +181,7 @@ export class AgentController extends EventEmitter {
       model: a.model, reasoning_effort: a.effort, status: a.status, activity: a.activity,
       turn_id: a.turnId, error: a.turnOrigin === 'user' && !metrics ? null : a.error ?? null,
       turn_origin: a.turnOrigin ?? 'parent',
-      parent_notification: parentNotificationCapability(a),
+      ...(a.lastDelegationRef && a.turnOrigin !== 'user' && !a.pendingDelegationStart && !(a.pendingDelegationSteer && a.pendingDelegationSteer.turnId === a.turnId) ? { delegation_ref: a.lastDelegationRef } : {}),
       final_report_pending: parentReportPending(a),
       ...(a.modelRecovery ? { model_recovery: { model: a.modelRecovery.model, reason: a.modelRecovery.reason } } : {}),
       context_source: a.contextSource ?? 'unknown',
@@ -225,7 +232,7 @@ export class AgentController extends EventEmitter {
       case 'spawn_agent': return this.spawn(args, action);
       case 'list_agents': return this.listAgents(args.includeModelDiagnostics !== false);
       case 'list_models': return this.models();
-      case 'send_message': return this.send(this.find(args.target), args.message);
+      case 'send_message': return this.send(this.find(args.target), args.message, { action });
       case 'followup_task': return this.followup(args.target, args.message, args.replacement_model, action);
       case 'interrupt_agent': return this.interrupt(this.find(args.target));
       case 'ui_interrupt': return this.uiInterrupt(this.find(args.target));
@@ -291,13 +298,70 @@ export class AgentController extends EventEmitter {
   }
 
   async resumeThread(a, { effort = a.effort, ...overrides } = {}) {
-    const config = configWithEffort(roleConfig(a.role), a.effortPinned ? effort : undefined);
-    const response = await this.rpc('thread/resume', { threadId: a.threadId, excludeTurns: true, ...permissionParams(this.settings), ...overrides, ...(config ? { config } : {}) });
-    if ((a.externalThread || a.externalAdopted) && a.adoptedParentNotification === undefined && response?.thread?.id === a.threadId) {
-      const tools = await externalClientTools(response.thread);
-      if (tools.status === 'known') a.adoptedParentNotification = tools.parentNotification === true;
+    let config = configWithEffort(roleConfig(a.role), a.effortPinned ? effort : undefined);
+    const tools = parentNotificationTools.map(tool => tool.name).filter(name => !a.nativeCoordinationTools?.includes(name));
+    const fallback = this.owner && this.delegations && tools.length;
+    if (fallback) config = await withClaudeMessaging(config, { owner: this.owner, threadId: a.threadId, tools, cwd: a.cwd });
+    const params = { threadId: a.threadId, excludeTurns: true, ...permissionParams(this.settings), ...overrides, ...(config ? { config } : {}) };
+    let response = await this.rpc('thread/resume', params);
+    if (fallback && ['idle', 'notLoaded'].includes(response?.thread?.status?.type)) {
+      const hasTools = async () => {
+        const { data } = await this.rpc('mcpServerStatus/list', { threadId: a.threadId, serverName: claudeMessagingServer, detail: 'toolsAndAuthOnly' });
+        const server = data?.find(entry => entry.name === claudeMessagingServer);
+        return !!server && tools.every(name => Object.hasOwn(server.tools ?? {}, name));
+      };
+      try {
+        if (!await hasTools()) {
+          // Codex can retain the configuration of an already loaded thread.
+          // Release only our idle subscription, then retry the scoped resume.
+          const { thread } = await this.rpc('thread/read', { threadId: a.threadId, includeTurns: false });
+          if (!['idle', 'notLoaded'].includes(thread?.status?.type) || a.userPaused || this.hasActiveDescendant(a)) throw new Error('Codex became active during resume.');
+          await this.rpc('thread/unsubscribe', { threadId: a.threadId });
+          response = await this.rpc('thread/resume', params);
+          if (!['idle', 'notLoaded'].includes(response?.thread?.status?.type) || !await hasTools()) throw new Error('Codex did not advertise the required Claude message tools.');
+        }
+      } catch (cause) {
+        throw preflightFailure(new Error('Could not load the Claude coordination tools. Retry when this Codex thread is idle and its client has released it.', { cause }));
+      }
     }
     return response;
+  }
+
+  async prepareDelegation(a, message, action) {
+    return this.delegations?.prepare({ threadId: a.threadId, requestId: action?.requestId ?? randomUUID(), message });
+  }
+
+  async acceptStartedDelegation(a, turnId) {
+    const pending = a.pendingDelegationStart;
+    if (!pending || !this.delegations) return;
+    if (!pending.turnId) {
+      pending.turnId = turnId;
+      await this.persist();
+    }
+    await this.delegations.accept({ threadId: a.threadId, ref: pending.ref });
+    if (a.pendingDelegationStart === pending) {
+      a.lastDelegationRef = pending.ref;
+      a.pendingDelegationStart = null;
+    }
+  }
+
+  async acceptSteeredDelegation(a, pending) {
+    await this.delegations.accept({ threadId: a.threadId, ref: pending.ref });
+    if (a.pendingDelegationSteer === pending) {
+      if (a.turnId === pending.turnId || !a.turnId && !a.startingTurn && a.lastTurnId === pending.turnId && !a.pendingDelegationStart) a.lastDelegationRef = pending.ref;
+      a.pendingDelegationSteer = null;
+    }
+  }
+
+  async recoverDelegationStart(a, turn) {
+    const pending = a.pendingDelegationStart;
+    if (!pending || !this.delegations) return false;
+    const turnId = pending.turnId ?? turn?.id;
+    if (!turnId || !pending.turnId && (turnId === pending.priorTurnId || !await hasDelegationInput(this.rpc.bind(this), a.threadId, turnId, pending.fingerprint))) return false;
+    if (a.pendingDelegationStart !== pending) return false;
+    await this.acceptStartedDelegation(a, turnId);
+    if (!a.reconcileTurnId) a.reconcileTurnId = turnId;
+    return true;
   }
 
   visibleModels(provider) {
@@ -498,14 +562,15 @@ export class AgentController extends EventEmitter {
     } finally { this.reservations.delete(reservation); }
     const createdAtMs = now();
     const a = { id: randomUUID(), name, cwd, model, effort: reasoning_effort, effortPinned: nonempty(reasoning_effort), role, createdAtMs, lastActivityAtMs: createdAtMs, contextSource: context_mode === 'available' ? 'claude' : 'new', status: 'starting', activity: 'starting',
-      pending: [], turnId: null, completedTurns: new Set(), compactItems: new Set(), loaded: true, recoveryUsed: false, interrupted: false, spawning: true };
+      pending: [], turnId: null, completedTurns: new Set(), compactItems: new Set(), loaded: true, recoveryUsed: false, interrupted: false, spawning: true,
+      nativeCoordinationTools: parentNotificationTools.map(tool => tool.name) };
     this.agents.set(a.id, a);
     this.starting++;
     let spawnTurnId = null, recordSpawnAction = false;
     try {
       const config = configWithEffort(roleConfig(role) ?? { 'features.default_mode_request_user_input': true, ...nativeDefault }, reasoning_effort);
       const response = await this.rpc('thread/start', { cwd, ...(model ? { model } : {}), ...permissionParams(this.settings), ephemeral: false, serviceTier: 'default',
-        config, dynamicTools: role === 'default' ? [] : [parentNotificationTool] });
+        config, dynamicTools: parentNotificationTools });
       if (!nonempty(response.thread?.id)) throw new Error('thread/start returned no thread id.');
       this.updateResolved(a, response);
       if (!nonempty(a.model) && nonempty(configuredModel) && provider && a.modelProvider === provider) a.model = configuredModel;
@@ -529,7 +594,11 @@ export class AgentController extends EventEmitter {
         a.injected = true;
       }
       const collaboration = role === 'default' ? 'Claude is your parent agent.\n\n' : `${this.guidance.collaboration.trim()}\n\n`;
-      if (!a.interrupted) spawnTurnId = await this.startTurn(a, collaboration + roleInstructions + message, { newTask: true, plan: { model: a.model, effort: a.effort, catalog }, action });
+      if (!a.interrupted) {
+        const delegation = await this.prepareDelegation(a, message, action);
+        spawnTurnId = await this.startTurn(a, collaboration + roleInstructions + delegationInput(delegation?.ref, message),
+          { newTask: true, plan: { model: a.model, effort: a.effort, catalog }, action, delegation });
+      }
       const result = { ...this.view(a), context_snapshot: a.snapshot ? { ...copy(a.snapshot), ...(Object.hasOwn(snapshot, 'preview') ? { preview: copy(snapshot.preview) } : {}) } : null };
       this.markActionFailureReported(action, a.error, result);
       return result;
@@ -571,13 +640,15 @@ export class AgentController extends EventEmitter {
     for (const entry of matching) entry.request ? this.onRequest(entry.message) : this.observe(entry.message);
   }
 
-  async startTurn(a, text, { newTask = false, origin = 'parent', reportToParent = false, plan = { model: a.model, effort: a.effort }, action } = {}) {
+  async startTurn(a, text, { newTask = false, origin = 'parent', reportToParent = false, plan = { model: a.model, effort: a.effort }, action, delegation } = {}) {
     if (this.closed || this.closing) throw new Error('Agent controller is closed or closing.');
     if (a.userPaused) throw new Error('Agent is paused by the user. Only a user message can resume it.');
     const previousTaskTurns = newTask ? new Set(a.completedTurns) : null;
     const continueReport = !newTask && !!a.parentReportTurnId;
     a.parentReportTurnId = null;
     if (newTask) { a.recoveryUsed = false; a.interrupted = false; a.error = null; a.terminalEmitted = false; a.turnOrigin = origin; }
+    if (delegation) a.pendingDelegationStart = { ref: delegation.ref, priorTurnId: plan.priorTurnId ?? a.lastTurnId ?? null,
+      fingerprint: delegationInputFingerprint(Array.isArray(text) ? text[0].text : text) };
     a.compactItems.clear();
     resetAnswer(a);
     a.awaitingTurnId = true;
@@ -587,6 +658,7 @@ export class AgentController extends EventEmitter {
     a.modelUnavailableTurnId = null;
     a.status = a.pending.length ? 'waiting' : 'running'; a.activity = a.pending.length ? 'waiting for parent' : 'working'; a.turnId = null; a.overflow = false;
     a.startingTurn = true;
+    const startReady = a.startTurnReady = Promise.withResolvers();
     a.startEvents = [];
     if (plan.replacement) a.replacementAttempt = { model: plan.model, effort: plan.effort, priorTurnId: plan.priorTurnId };
     let response, boundTurnId = null, startRequested = false;
@@ -610,6 +682,7 @@ export class AgentController extends EventEmitter {
         ...(plan.model ? { model: plan.model } : {}), ...(plan.effort ? { effort: plan.effort } : {}), serviceTierForTurn: 'default' });
       if (!nonempty(response?.turn?.id)) throw new Error('turn/start returned no turn id; start outcome is unknown.');
       boundTurnId = response.turn.id;
+      if (delegation) await this.acceptStartedDelegation(a, boundTurnId);
       if (a.turnOrigin === 'user' && (reportToParent || continueReport)) a.parentReportTurnId = boundTurnId;
       // Only an authoritative start reply ties the native turn to this tool result.
       if (action) a.startAction = { action, turnId: boundTurnId };
@@ -625,7 +698,13 @@ export class AgentController extends EventEmitter {
       const observed = [...new Set((a.startEvents ?? []).filter((entry) => !entry.request && entry.message.method === 'turn/started')
         .map((entry) => entry.message.params.turn.id).filter((id) => id !== plan.priorTurnId && !a.completedTurns.has(id)))];
       boundTurnId ??= observed.length === 1 ? observed[0] : null;
-      if (boundTurnId && a.startEvents) this.acceptTurnModel(a, plan, boundTurnId);
+      if (boundTurnId && a.startEvents) {
+        this.acceptTurnModel(a, plan, boundTurnId);
+        if (delegation && !a.pendingDelegationStart?.turnId) {
+          await this.acceptStartedDelegation(a, boundTurnId).catch(error => this.emit('controllerError', error));
+        }
+      }
+      if (delegation && !boundTurnId && (!startRequested || Number.isInteger(error.code))) a.pendingDelegationStart = null;
       await this.replayTurnStart(a, boundTurnId);
       if (!boundTurnId && plan.model && providerModelUnavailable(error)) {
         a.replacementAttempt = null;
@@ -668,6 +747,8 @@ export class AgentController extends EventEmitter {
     finally {
       a.startingTurn = false;
       a.startEvents = null;
+      startReady.resolve();
+      if (a.startTurnReady === startReady) a.startTurnReady = null;
       // Keep the prior task's IDs until start notifications have been processed.
       // After binding a new turn, admission checks below reject unrelated turns.
       if (previousTaskTurns && (a.turnId || a.terminalEmitted && a.status !== 'unknown')) {
@@ -694,6 +775,7 @@ export class AgentController extends EventEmitter {
     const events = a.startEvents ?? [];
     a.startEvents = null;
     if (turnId && !a.terminalEmitted && !a.turnId) { a.turnId = turnId; a.awaitingTurnId = false; }
+    a.startTurnReady?.resolve();
     for (const entry of events) {
       const p = entry.message.params ?? {};
       const sourceTurn = p.turnId ?? p.turn?.id;
@@ -745,9 +827,10 @@ export class AgentController extends EventEmitter {
         const ownedId = a.reconcileTurnId;
         const turn = ownedId && !a.userPaused && (idle || status === 'active')
           ? await findOwnedTurn(this.rpc.bind(this), a.threadId, ownedId)
-          : status === 'active' || idle && a.replacementAttempt ? await this.latestNativeTurn(a) : undefined;
+          : status === 'active' || idle && (a.replacementAttempt || a.pendingDelegationStart) ? await this.latestNativeTurn(a) : undefined;
         if (a.settlingTurn) { await a.settlingTurn; return { resumed }; }
         if (a.status !== 'unknown') return { resumed };
+        if (idle || status === 'active') await this.recoverDelegationStart(a, turn);
         if (a.replacementAttempt && (status === 'active' || idle)) {
           const attempt = a.replacementAttempt;
           if (idle && (turn?.id ?? null) === attempt.priorTurnId) {
@@ -890,13 +973,13 @@ export class AgentController extends EventEmitter {
       const thread = response?.thread;
       if (thread?.id !== id || !nonempty(thread.cwd) || !path.posix.isAbsolute(thread.cwd) && !path.win32.isAbsolute(thread.cwd)) throw new Error('Native thread metadata has no matching ID and absolute cwd.');
       if (!['idle', 'notLoaded'].includes(thread.status?.type)) throw new Error(`Native thread status is ${thread.status?.type ?? 'unknown'}; active or unconfirmed external threads cannot be adopted.`);
-      const { parentNotification, ...clientTools } = await externalClientTools(thread);
+      const { parentNotification, coordinationTools, ...clientTools } = await externalClientTools(thread);
       if (this.stopAllInProgress || this.stopAllEpoch !== stopAllEpoch) throw new Error('A user stop-all action interrupted adoption; retry afterward.');
       const createdAtMs = Number.isFinite(thread.createdAt) && thread.createdAt > 0 && Number.isSafeInteger(thread.createdAt * 1000) ? thread.createdAt * 1000 : null;
       const lastActivityAtMs = Number.isFinite(thread.updatedAt) && thread.updatedAt > 0 ? thread.updatedAt * 1000 : null;
       const a = { id: randomUUID(), threadId: id, cwd: thread.cwd, createdAtMs, lastActivityAtMs, contextSource: 'codex', status: 'interrupted', activity: 'adopted',
         pending: [], turnId: null, completedTurns: new Set(), compactItems: new Set(), loaded: false, recoveryUsed: false, interrupted: false, terminalEmitted: true, adopting: true, externalAdopted: true, externalThread: true,
-        ...(clientTools.status === 'known' ? { adoptedParentNotification: parentNotification === true } : {}) };
+        nativeCoordinationTools: coordinationTools, adoptedParentNotification: parentNotification === true };
       if (this.pausedThreads.has(id)) { a.userPaused = true; a.userControlStatus = 'stopped'; a.interrupted = true; }
       this.updateResolved(a, { thread });
       this.retiredThreads.delete(id); this.agents.set(a.id, a); this.threads.set(id, a);
@@ -907,13 +990,13 @@ export class AgentController extends EventEmitter {
         const limitation = clientTools.status === 'unknown'
           ? 'The original client’s dynamic tools could not be verified. If a needed tool is unavailable here, continue in the original Codex client.'
           : clientTools.tools.length ? 'Original client dynamic tools are unavailable here. Continue in the original Codex client if those tools are needed.' : undefined;
-        const limitations = [limitation, parentNotificationLimitation(result.parent_notification ?? parentNotificationCapability(a))].filter(Boolean);
-        const outcome = { ...result, client_tools_unavailable: clientTools, ...(limitations.length ? { limitations } : {}) };
+        const outcome = { ...result, client_tools_unavailable: clientTools, ...(limitation ? { limitations: [limitation] } : {}) };
         if (action?.outcome === result) action.outcome = outcome;
         return outcome;
       } catch (error) {
         if (['agent_model_unavailable', 'model_catalog_unavailable'].includes(error.code)) throw error;
         const failure = new Error(`Thread ${id} is registered as agent ${a.id}. ${error.message} Inspect the thread in Codex or retry using this agent ID; do not create replacement work.`, { cause: error });
+        if (error[ACTION_PREFLIGHT_FAILURE]) preflightFailure(failure);
         if (action?.outcome === error) {
           Object.assign(failure, { reason: error.reason, recovery: error.recovery, agent_id: a.id, thread_id: id, status: a.status });
           action.outcome = failure;
@@ -939,7 +1022,6 @@ export class AgentController extends EventEmitter {
     if (a.userResumeToken && a.userResumeToken !== resumeToken) throw new Error('A direct user message is resuming this agent; retry after it completes.');
     if (a.userPaused) throw new Error('This agent is paused by the user. The user can resume it with a direct message in the Codex interface.');
     const epoch = a.controlEpoch ?? 0;
-    const wireInput = origin === 'user' ? directUserInput(message, attachments) : input(claudeMessagePrefix + message);
     if (a.adopting && !existingReservation) throw new Error(`Thread ${a.threadId} is being adopted.`);
     if (a.externalConflict) throw new Error(`Thread ${a.threadId} became active in another client. Close this agent and retry adoption once the native thread is idle.`);
     if (replacementModel !== undefined) this.requireModelRecovery(a, recoveryTicket);
@@ -958,17 +1040,33 @@ export class AgentController extends EventEmitter {
       if (!a.turnId || a.status === 'compacting') throw new Error('Agent turn is not steerable yet.');
       const turnId = a.turnId, turnOrigin = a.turnOrigin;
       const changesReport = origin === 'user' && turnOrigin === 'user' && reportToParent !== undefined;
+      const recordsDelegation = origin !== 'user' && !!this.delegations;
+      if (recordsDelegation && a.delegationSteering) throw preflightFailure(new Error('A Claude message is already being sent to this turn. Retry after its acknowledgement.'));
+      if (recordsDelegation) a.delegationSteering = true;
       a.sending = (a.sending ?? 0) + 1;
+      let pendingSteer, steerRequested = false;
       try {
+        const delegation = recordsDelegation ? await this.prepareDelegation(a, message, action) : undefined;
+        const wireInput = origin === 'user' ? directUserInput(message, attachments) : input(claudeMessagePrefix + delegationInput(delegation?.ref, message));
+        if (delegation) {
+          pendingSteer = { ref: delegation.ref, turnId, fingerprint: delegationInputFingerprint(wireInput[0].text) };
+          a.pendingDelegationSteer = pendingSteer;
+          await this.persist();
+        }
+        if (a.userPaused || a.turnId !== turnId || (a.controlEpoch ?? 0) !== epoch) throw preflightFailure(new Error('The selected turn ended or changed before the message could be sent. Inspect the same agent before retrying.'));
+        steerRequested = true;
         const response = await this.rpc('turn/steer', { threadId: a.threadId, expectedTurnId: turnId, input: wireInput });
+        const confirmed = response?.turnId === turnId;
+        if (pendingSteer && confirmed) await this.acceptSteeredDelegation(a, pendingSteer);
         // The acknowledgement can arrive after this turn completed and even
         // after another turn started. Never transfer ownership of that new turn.
         const crossedCompletion = a.turnId !== turnId || a.completedTurns.has(turnId);
-        if (crossedCompletion || changesReport && (response?.turnId !== turnId || a.userPaused || (a.controlEpoch ?? 0) !== epoch)) {
+        if (crossedCompletion || delegation && !confirmed || changesReport && (!confirmed || a.userPaused || (a.controlEpoch ?? 0) !== epoch)) {
           await this.persist();
           return { agent_id: a.id, status: 'steer_unconfirmed', turn_id: turnId,
+            ...(delegation && confirmed ? { delegation_ref: delegation.ref } : {}),
             recovery: changesReport ? 'Codex could not confirm the message and final reply setting for this turn. Inspect the same agent before retrying.' :
-              'The turn completed while Codex was acknowledging the message. The message outcome is unknown. Inspect the same agent before retrying.' };
+              'The message outcome is unknown. Inspect the same agent before retrying.' };
         }
         const reportChanged = changesReport && a.turnOrigin === 'user' && (a.parentReportTurnId === turnId) !== reportToParent;
         if (reportChanged) a.parentReportTurnId = reportToParent ? turnId : null;
@@ -984,8 +1082,18 @@ export class AgentController extends EventEmitter {
           final_reply_to_parent: a.turnOrigin !== 'user' || a.parentReportTurnId === turnId, report_changed: reportChanged } : {};
         this.action('send', a, message, origin, attachments, turnId, 'steer');
         await this.persist();
-        return { agent_id: a.id, status: 'steered', turn_id: response.turnId ?? turnId, ...routing };
-      } finally { a.sending--; if (a.interrupted) this.stopTree(a).catch(() => {}); }
+        return { agent_id: a.id, status: 'steered', turn_id: response?.turnId ?? turnId, ...(delegation ? { delegation_ref: delegation.ref } : {}), ...routing };
+      } catch (error) {
+        if (pendingSteer && (!steerRequested || Number.isInteger(error.code))) {
+          a.pendingDelegationSteer = null;
+          await this.persist();
+        }
+        throw error;
+      } finally {
+        if (recordsDelegation) a.delegationSteering = false;
+        a.sending--;
+        if (a.interrupted) this.stopTree(a).catch(() => {});
+      }
     }
     if (a.resuming) throw new Error('Agent followup is already starting.');
     const reservation = existingReservation ?? Symbol('followup');
@@ -1047,15 +1155,19 @@ export class AgentController extends EventEmitter {
       }
       if (a.userPaused || (a.controlEpoch ?? 0) !== epoch) throw new Error('The agent was paused by the user before the message could be sent. The user can resume it with a direct message in the Codex interface.');
       if (plan.replacement) this.requireIdleReplacement(a, { allowResume: true });
+      const delegation = origin === 'user' ? undefined : await this.prepareDelegation(a, message, action);
+      const claudeInput = claudeMessagePrefix + delegationInput(delegation?.ref, message);
       if (!followup) {
         await this.rpc('thread/inject_items', { threadId: a.threadId,
-          items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: claudeMessagePrefix + message }] }] });
+          items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: claudeInput }] }] });
+        if (delegation) await this.delegations.accept({ threadId: a.threadId, ref: delegation.ref });
         this.action('send', a, message, origin, attachments);
         await this.persist();
-        return { agent_id: a.id, status: 'stored', model_turn_started: false };
+        return { agent_id: a.id, status: 'stored', model_turn_started: false, ...(delegation ? { delegation_ref: delegation.ref } : {}) };
       }
       const recipient = origin === 'user' && (reportToParent !== undefined || privateTask || !a.parentContinuationPending) ? 'user' : 'parent';
-      const startedTurnId = await this.startTurn(a, wireInput, { newTask: true, origin: recipient, reportToParent, plan, action });
+      const wireInput = origin === 'user' ? directUserInput(message, attachments) : input(claudeInput);
+      const startedTurnId = await this.startTurn(a, wireInput, { newTask: true, origin: recipient, reportToParent, plan, action, delegation });
       this.action('send', a, message, origin, attachments, startedTurnId, 'start');
       await this.persist();
       const result = this.view(a);
@@ -1669,13 +1781,57 @@ export class AgentController extends EventEmitter {
     if (kind === 'failed' || kind === 'unknown') a.error = details;
     const event = this.publish(a, kind, details);
     if (kind === 'completed' && event) a.parentContinuationPending = false;
-    if (event && action) { action.failureDetails = details; action.trackFailure(event); }
+    if (event && action?.trackFailure) { action.failureDetails = details; action.trackFailure(event); }
     this.updateStopStatus(a);
   }
 
   pruneRequestEvents(a) {
     this.pendingEvents = this.pendingEvents.filter((event) => event.agent_id !== a.id || !['question', 'approval'].includes(event.kind)
       || (!a.userPaused && a.pending.some((request) => request.id === event.request_id && request.params.threadId === (event.source_thread_id ?? a.threadId))));
+  }
+
+  async handleCoordinationTool({ threadId, turnId, tool, arguments: args, requestId, transport = 'native' }) {
+    const a = this.threads.get(threadId);
+    if (!a || this.retiredThreads.has(threadId) || this.closed || this.closing) throw coordinationError('thread_not_owned', 'This tool is available only to directly registered Codex agents.');
+    if (transport === 'mcp' && a.startingTurn) await a.startTurnReady?.promise;
+    if (a.userPaused) throw coordinationError('agent_paused', 'The agent is paused. Resume it with a direct user message before notifying Claude.');
+    if (a.startingTurn || !a.turnId && a.pendingDelegationStart) throw delegationPending();
+    const activeTurn = a.turnId;
+    if (a.terminalEmitted || !activeTurn || turnId && turnId !== activeTurn) throw coordinationError('stale_agent_turn', 'This tool requires a confirmed active Codex turn.');
+    if (tool === listDelegationsTool.name) {
+      const { limit, before, messageId } = normalizeListDelegationsArgs(args);
+      if (messageId) {
+        if (!this.getClaudeMessageStatus) throw coordinationError('status_unavailable', 'Claude message delivery status is unavailable.');
+        return this.getClaudeMessageStatus({ threadId, id: messageId });
+      }
+      const entries = await this.delegations?.list(threadId, { limit: limit + 1, before }) ?? [];
+      return { delegations: entries.slice(0, limit), next_cursor: entries.length > limit ? entries[limit - 1].ref : null };
+    }
+    if (tool !== parentNotificationTool.name) throw coordinationError('unsupported_tool', 'Unsupported Claude coordination tool.');
+    const { message, ref: selectedRef, delivery } = normalizeNotificationArgs(args);
+    if (a.pendingDelegationStart?.turnId === activeTurn) await this.acceptStartedDelegation(a, activeTurn);
+    const steer = a.pendingDelegationSteer;
+    if (steer?.turnId === activeTurn && (!selectedRef || selectedRef === steer.ref)) {
+      if (a.delegationSteering || !await hasDelegationInput(this.rpc.bind(this), threadId, activeTurn, steer.fingerprint).catch(() => false)) throw delegationPending();
+      await this.acceptSteeredDelegation(a, steer);
+      await this.persist();
+    }
+    if (a.pendingDelegationStart && (!selectedRef || selectedRef === a.pendingDelegationStart.ref)) throw delegationPending();
+    const ref = selectedRef ?? (a.turnOrigin === 'parent' ? a.lastDelegationRef : undefined);
+    const connectedChat = this.owner && a.turnOrigin === 'user';
+    const legacyParent = a.turnOrigin !== 'user' && !a.externalThread && !a.nativeCoordinationTools;
+    if (this.delegations && !ref && !connectedChat && !legacyParent) throw coordinationError('delegation_required', 'Use list_delegations and select a reply_to reference for the Claude chat you intend to message.');
+    if (a.turnId !== activeTurn || a.userPaused) throw coordinationError('stale_agent_turn', 'The active Codex turn changed before the message could be sent.');
+    if (this.sendClaudeMessage) {
+      if (!nonempty(requestId)) throw coordinationError('invalid_request', 'A native Codex tool call ID is required to send this message.');
+      const stableId = createHash('sha256').update(JSON.stringify([transport, activeTurn, requestId])).digest('hex');
+      return this.sendClaudeMessage({ threadId, ref, delivery, message, requestId: stableId, agentId: a.id, turnId: activeTurn });
+    }
+    if (selectedRef || this.delegations) throw coordinationError('delivery_unavailable', 'Claude message delivery is unavailable.');
+    a.lastActivityAtMs = now();
+    this.publish(a, 'message', { message });
+    await this.persist();
+    return { status: 'queued' };
   }
 
   async serverRequest(message) {
@@ -1696,20 +1852,19 @@ export class AgentController extends EventEmitter {
     if (direct && a.terminalEmitted) { await this.client.reject(message.id, -32602, 'Agent has no active turn.'); return; }
     if (message.method === 'item/tool/call') {
       if (!activeTurnId || activeTurnId !== p.turnId) { await this.client.reject(message.id, -32602, 'Dynamic tool call has no confirmed active turn.'); return; }
-      if (isParentNotificationCall(p)) {
-        const limitation = parentNotificationLimitation(parentNotificationCapability(a));
-        const problem = !direct ? 'Send your update to your Codex parent agent, which can coordinate with Claude.' :
-          a.userPaused ? 'The agent is paused. Resume it with a direct user message before notifying Claude.' :
-          parentReportPending(a) ? 'The user selected your final reply to share with Claude. Put the report in that reply.' :
-          limitation ?? (!nonempty(p.arguments?.message) ? 'A nonempty message is required.' : undefined);
-        if (problem) {
-          await this.client.respond(message.id, { contentItems: [{ type: 'inputText', text: problem }], success: false });
+      const notify = isParentNotificationCall(p), list = isListDelegationsCall(p);
+      const pluginTool = (notify || list) && (!a.externalThread || a.nativeCoordinationTools?.includes(p.tool) || notify && a.adoptedParentNotification === true);
+      if (pluginTool || (notify || list) && !direct) {
+        let result;
+        try {
+          if (!direct) throw coordinationError('thread_not_owned', 'Send your update to your Codex parent agent, which can coordinate with Claude.');
+          result = await this.handleCoordinationTool({ threadId: sourceId, turnId: p.turnId, tool: p.tool, arguments: p.arguments, requestId: String(p.itemId ?? message.id) });
+        } catch (error) {
+          await this.client.respond(message.id, { contentItems: [{ type: 'inputText', text: error.message }], success: false });
           return;
         }
-        a.lastActivityAtMs = now();
-        this.publish(a, 'message', { message: p.arguments.message });
-        await this.persist();
-        await this.client.respond(message.id, { contentItems: [{ type: 'inputText', text: 'Queued for delivery to Claude.' }], success: true });
+        const text = !this.delegations && notify ? 'Queued for delivery to Claude.' : JSON.stringify(result);
+        await this.client.respond(message.id, { contentItems: [{ type: 'inputText', text }], success: list || ['queued', 'sent'].includes(result.status) });
         return;
       }
       if (a.externalThread || a.externalAdopted) {
@@ -1807,7 +1962,8 @@ export class AgentController extends EventEmitter {
       id: a.id, threadId: a.threadId, name: a.name, threadName: a.threadName, cwd: a.cwd, model: a.model, modelProvider: a.modelProvider, modelRecovery: a.modelRecovery, replacementAttempt: a.replacementAttempt, lastModelRecovery: a.lastModelRecovery, effort: a.effort, effortPinned: a.effortPinned, role: a.role, status: a.status,
       activity: a.activity, createdAtMs: a.createdAtMs, lastActivityAtMs: a.lastActivityAtMs, turnId: a.turnId, lastTurnId: a.lastTurnId, turnOrigin: a.turnOrigin, pendingUserSteer: a.pendingUserSteer, result: a.result, error: a.error, tokenUsage: a.tokenUsage, pauseReconcileTurnId: a.pauseReconcileTurnId,
       parentContinuationPending: a.parentContinuationPending, reconcileTurnId: a.reconcileTurnId, awaitingTurnId: a.awaitingTurnId, answerTurnId: a.answerTurnId, liveAnswerOnly: a.liveAnswerOnly, unclassifiedResult: a.unclassifiedResult, recovery: a.recovery,
-      adoptedParentNotification: a.adoptedParentNotification, parentReportTurnId: a.parentReportTurnId,
+      adoptedParentNotification: a.adoptedParentNotification, parentReportTurnId: a.parentReportTurnId, nativeCoordinationTools: a.nativeCoordinationTools,
+      lastDelegationRef: a.lastDelegationRef, pendingDelegationStart: a.pendingDelegationStart, pendingDelegationSteer: a.pendingDelegationSteer,
       snapshot: a.snapshot, injected: a.injected, contextSource: a.contextSource, recoveryUsed: a.recoveryUsed, externalAdopted: a.externalAdopted, externalConflict: a.externalConflict, externalThread: a.externalThread, unavailableTools: a.unavailableTools, userPaused: a.userPaused, userControlStatus: a.userControlStatus, userPauseId: a.userPauseId,
     })) };
       return (async () => {

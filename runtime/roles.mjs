@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isParentNotificationSpec } from './parent-notification.mjs';
+import { coordinationSpec, isParentNotificationSpec } from './parent-notification.mjs';
 
 export function loadGuidance(file = new URL('../config/guidance.json', import.meta.url)) {
   const guidance = JSON.parse(readFileSync(file, 'utf8'));
@@ -65,11 +65,14 @@ export async function externalClientTools(thread) {
     if (record.type !== 'session_meta' || record.payload?.id !== thread.id) return unknown;
     const specs = record.payload.dynamic_tools ?? [];
     if (!Array.isArray(specs)) return unknown;
-    const names = [];
+    const names = [], coordinationTools = [];
     let parentNotification = false;
     for (const tool of specs) {
       if (typeof tool?.name !== 'string') return unknown;
-      if (isParentNotificationSpec(tool)) {
+      const coordination = coordinationSpec(tool);
+      if (coordination) {
+        coordinationTools.push(coordination);
+      } else if (isParentNotificationSpec(tool)) {
         parentNotification = true;
       } else if (tool.type === 'namespace') {
         if (!Array.isArray(tool.tools)) return unknown;
@@ -79,7 +82,7 @@ export async function externalClientTools(thread) {
         names.push(tool.namespace == null ? tool.name : `${tool.namespace}.${tool.name}`);
       }
     }
-    return { status: 'known', tools: names, ...(parentNotification ? { parentNotification } : {}) };
+    return { status: 'known', tools: names, ...(coordinationTools.length ? { coordinationTools } : {}), ...(parentNotification ? { parentNotification } : {}) };
   } catch { return unknown; }
   finally { await file?.close().catch(() => {}); }
 }

@@ -64,7 +64,7 @@ test('desktop Enter submits without a native button and the footer control route
 
 test('the final reply checkbox applies only after a confirmed send and respects Claude-owned turns', async t => {
   const hooks = [], sends = [], notices = [];
-  const agent = { agent_id: 'a', status: 'interrupted', turn_id: null, parent_continuation_pending: true, parent_notification: { status: 'available' } };
+  const agent = { agent_id: 'a', status: 'interrupted', turn_id: null, parent_continuation_pending: true };
   let unconfirmed = false;
   const $ = { ui: { resolve: () => Object.fromEntries(['Box', 'Text', 'Button', 'Input', 'Markdown'].map(type => [type, props => ({ type, props })])), invalidate() {}, open: async () => ({ isPlaced: true }), scroll: async () => ({}), toast: text => notices.push(text) }, clock: { every: () => ({ cancel() {} }) } };
   connect($, async (_$, op, args) => {
@@ -97,20 +97,20 @@ test('the final reply checkbox applies only after a confirmed send and respects 
     await button.props.onPress(e);
   };
   const send = async text => (await draw()).find(node => node.type === 'Input').props.onSubmit(text);
-  assert.equal((await option()).props.label, '☑ 本轮回复发给 Claude');
+  assert.equal((await option()).props.label, '☑ 最终回复');
   await send('继续');
   assert.deepEqual(sends.pop(), { target: 'a', message: '继续', report_to_parent: true, expected_turn_id: null });
   assert.deepEqual(notices, []);
 
   await press(await option());
-  assert.equal((await option()).props.label, '☐ 本轮回复发给 Claude');
+  assert.equal((await option()).props.label, '☐ 最终回复');
   assert.equal(sends.length, 0);
   assert.equal(agent.final_report_pending, true);
   unconfirmed = true;
   await send('先给我看');
   assert.deepEqual(notices, []);
   assert.equal(agent.final_report_pending, true);
-  assert.equal((await option()).props.label, '☐ 本轮回复发给 Claude');
+  assert.equal((await option()).props.label, '☐ 最终回复');
   unconfirmed = false;
   await send('先给我看');
   assert.deepEqual(sends.at(-1), { target: 'a', message: '先给我看', report_to_parent: false, expected_turn_id: 'run' });
@@ -125,14 +125,14 @@ test('the final reply checkbox applies only after a confirmed send and respects 
   await observeUI($, { agents: [agent] });
   await oldButton.props.onPress();
   assert.equal((await option()).type, 'Text');
-  assert.deepEqual((await option()).props.children, ['☑ 本轮回复发给 Claude']);
+  assert.deepEqual((await option()).props.children, ['☑ 最终回复']);
   await send('补充给 Codex');
   assert.deepEqual(sends.at(-1), { target: 'a', message: '补充给 Codex', expected_turn_id: 'run' });
   assert.deepEqual(notices, []);
 
   Object.assign(agent, { status: 'completed', turn_id: null, parent_continuation_pending: false });
   await observeUI($, { agents: [agent] });
-  assert.equal((await option()).props.label, '☐ 本轮回复发给 Claude');
+  assert.equal((await option()).props.label, '☐ 最终回复');
   await send('仅给我看');
   assert.deepEqual(sends.at(-1), { target: 'a', message: '仅给我看', report_to_parent: false, expected_turn_id: null });
   assert.deepEqual(notices, ['本轮回复不会发给 Claude']);

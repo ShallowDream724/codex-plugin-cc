@@ -34,10 +34,11 @@ const copyLabels = { pending: '正在复制…', copied: '已复制', failed: '�
 const copyIcons = { pending: copyPendingIcon, copied: copiedIcon, failed: copyFailedIcon, file: copyFileIcon };
 const copyLabelWidth = Math.max(...Object.values(copyLabels).map(label => label.length));
 const copyIconSize = Math.max(copyIcon.length, ...Object.values(copyIcons).map(source => source.length));
+const copyNoticeAllowance = { nodes: 2, chars: 512, wireChars: 512 };
 const clipboardUnavailable = new Set(['no-clipboard', 'no-surface', 'unanswered']);
 const safe = (value) => String(value).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '�');
 const idOf = (agent) => agent.agent_id || agent.id;
-const summaryFields = ['name', 'model', 'reasoning_effort', 'context_source', 'permissions_mode', 'context_used_tokens', 'context_limit_tokens', 'status', 'user_paused', 'user_control_status', 'created_at_ms', 'last_activity_at_ms', 'parent_continuation_pending', 'turn_id', 'turn_origin', 'parent_notification', 'final_report_pending'];
+const summaryFields = ['thread_id', 'name', 'model', 'reasoning_effort', 'context_source', 'permissions_mode', 'context_used_tokens', 'context_limit_tokens', 'status', 'user_paused', 'user_control_status', 'created_at_ms', 'last_activity_at_ms', 'parent_continuation_pending', 'turn_id', 'turn_origin', 'final_report_pending'];
 const summaries = (agents) => agents.map((agent) => ({ agent_id: idOf(agent), ...Object.fromEntries(summaryFields.filter((key) => Object.hasOwn(agent, key)).map((key) => [key, agent[key]])) }));
 const entryKey = (entry) => `${entry.turn_id || ''}:${entry.id}`;
 const nativeGapAnchor = entry => entry.turn_id && !String(entry.id).startsWith('action:');
@@ -1282,7 +1283,6 @@ function updateAgent(id, fields) {
   let changed = false;
   for (const key of summaryFields) {
     if (!Object.hasOwn(fields, key) || agent[key] === fields[key]) continue;
-    if (key === 'parent_notification' && agent[key]?.status === fields[key]?.status && agent[key]?.reason === fields[key]?.reason) continue;
     agent[key] = fields[key]; changed = true;
   }
   return changed;
@@ -2490,7 +2490,7 @@ function renderPane($, e, next) {
       if (feedback?.phase === 'file') return Markdown({ key, text: `[${label}](<${feedback.fileUrl}>)` });
       if (feedback?.phase === 'failed') return caption(key, feedback.text);
     };
-    const copyButton = (key, feedbackKey, label, onPress) => {
+    const copyButton = (key, feedbackKey, label, onPress, { alignTooltipRight = false } = {}) => {
       const feedback = copyStatus(feedbackKey);
       const status = copyLabels[feedback?.phase];
       const name = status || label;
@@ -2498,12 +2498,13 @@ function renderPane($, e, next) {
       const labelPadding = Math.max(label.length, copyLabelWidth) - name.length;
       if (e.surface !== 'desktop' || typeof Svg !== 'function') return budget.reserveChars(Button({ key, plain: true, label: name, onPress: press }), labelPadding);
       const source = copyIcons[feedback?.phase] || copyIcon;
-      const control = nativeGraphicButton({ Box, Button: copyTarget }, { key, label: name, onPress: press, width: 3, children: [
+      const width = 3, tooltipWidth = 18;
+      const control = nativeGraphicButton({ Box, Button: copyTarget }, { key, label: name, onPress: press, width, children: [
         Svg({ key: `${key}_icon`, source, alt: name, width: 15, height: 15 }),
       ] });
       // Feedback paints over the same control. Budget for the largest icon and
       // label from the first frame so copy cannot change the transcript window.
-      return budget.reserveChars(hint(`${key}_hint`, control, name, 18, 0, !!status), 3 * labelPadding, 3 * labelPadding + copyIconSize - source.length);
+      return budget.reserveChars(hint(`${key}_hint`, control, name, tooltipWidth, alignTooltipRight ? width - tooltipWidth : 0, !!status), 3 * labelPadding, 3 * labelPadding + copyIconSize - source.length);
     };
     const disclosure = (key, label, onPress, entry, integration = false, expanded) => {
       const activate = entry && entry.type !== 'turnSummary' ? (...args) => {
@@ -2617,16 +2618,25 @@ function renderPane($, e, next) {
       control.navigationActions.set(buttonKey, activate);
       return disclosure(buttonKey, label, activate);
     };
-    const groupCost = node => {
+    const groupCost = (node, notice) => {
       const cost = budget.cost(node);
+      const extra = budget.cost(notice);
       // The reading marker wraps its group. Either prefix observer can wrap
       // another group once, since the timeline prefix excludes the anchor file.
-      return { ...cost, depth: cost.depth + 1 };
+      return { depth: cost.depth + 1,
+        nodes: cost.nodes - Math.min(extra.nodes, copyNoticeAllowance.nodes),
+        chars: cost.chars - Math.min(extra.chars, copyNoticeAllowance.chars),
+        wireChars: cost.wireChars - Math.min(extra.wireChars, copyNoticeAllowance.wireChars) };
     };
     const renderGroup = record => {
       const group = record.group;
       const first = group.items[0], groupKey = `${id}:${entryKey(first)}:group`, folded = !state.folds.has(groupKey);
       const groupRows = [], rowGap = e.surface === 'desktop' ? 0.7 : 'sm';
+      let notice;
+      const addCopyNotice = (children, key, feedbackKey, label) => {
+        const feedback = copyNotice(key, feedbackKey, label);
+        if (feedback) { notice = feedback; children.push(feedback); }
+      };
       const groupBox = (children) => {
         const key = entryKey(first), props = { key: `activity_group_${id}:${key}`, flexDirection: 'column', rowGap, minWidth: 0 };
         const groupTree = Box({ ...props, children });
@@ -2647,7 +2657,7 @@ function renderPane($, e, next) {
         const node = paginate();
         // Adjacent file chunks share one wrapper in the final tree. Counting
         // it with each chunk keeps the planner safe even for scattered files.
-        const cost = groupCost(first.fileView?.kind === 'chunk' ? fileBuffer(first.fileView.key, [node]) : node);
+        const cost = groupCost(first.fileView?.kind === 'chunk' ? fileBuffer(first.fileView.key, [node]) : node, node === groupTree ? notice : undefined);
         return { node, cost, ...(first.fileView ? {} : { paginate }) };
       };
       if (first.type === 'turnProcessPending') {
@@ -2697,8 +2707,7 @@ function renderPane($, e, next) {
             const time = finalTimestamp(entry.completed_at_ms ?? page.turns?.get(entry.turn_id)?.completed_at_ms, now);
             message.push(Box({ key: `message_actions_${key}`, flexDirection: 'row', alignItems: 'center', gap: 'xs', justifyContent: 'flex-start',
               children: [action, ...(time ? [caption(`message_time_${key}`, time)] : [])] }));
-            const notice = copyNotice(`message_copy_error_${key}`, entryKey(entry), '打开完整回复');
-            if (notice) message.push(notice);
+            addCopyNotice(message, `message_copy_error_${key}`, entryKey(entry), '打开完整回复');
           }
           const attachments = Array.isArray(entry.data?.attachments) ? entry.data.attachments : Array.isArray(entry.data?.content) ? entry.data.content.filter((part) => ['localImage', 'mention'].includes(part?.type)) : [];
           if (attachments.length) message.push(Box({ key: `attachments_${key}`, flexDirection: 'row', flexWrap: 'wrap', gap: 'sm', children: attachments.map((part, index) => {
@@ -2756,8 +2765,7 @@ function renderPane($, e, next) {
             control.fileActions.set(controlKey, { ...file, token, offset });
             if (typeof Client === 'function') itemRows.push(Box({ position: 'relative', height: 0, children: [Box({ position: 'absolute', top: 0, left: 0, width: 1, height: 1, children: [Client({ key: controlKey, module: './file-stream-control.js', width: 1, height: 1, props: { token } })] })] }));
           }
-          const notice = file.isFirst && copyNotice(`diff_copy_error_${fileKey}`, `diff:${fileKey}`, '打开完整差异');
-          if (notice) itemRows.push(notice);
+          if (file.isFirst) addCopyNotice(itemRows, `diff_copy_error_${fileKey}`, `diff:${fileKey}`, '打开完整差异');
           continue;
         }
         const toolStart = itemRows.length;
@@ -2838,8 +2846,7 @@ function renderPane($, e, next) {
           if (['imageView', 'imageGeneration'].includes(entry.type) && localImage && !entry.media?.has_images) {
             if (typeof Image === 'function' && /\.png$/i.test(imagePath)) itemRows.push(previewImage(`legacy_${key}`, { ...entry.data, path: imagePath, alt: `图片：${imagePath}` }, key));
             itemRows.push(copyButton(`copy_${key}`, `image:${key}`, '复制图片路径', (press = {}) => copyWithFeedback($, id, `image:${key}`, press.surface ?? e.surface, imagePath)));
-            const notice = copyNotice(`image_copy_error_${key}`, `image:${key}`);
-            if (notice) itemRows.push(notice);
+            addCopyNotice(itemRows, `image_copy_error_${key}`, `image:${key}`);
           }
           if (loaded?.offset > 0) itemRows.push(disclosure(`detail_prev_${key}`, '上一页输出', () => detail($, id, entry, Math.max(0, loaded.offset - 16000))));
           const truncated = entry.deferred || (entry.preview?.length ?? 0) >= 4096 || entry.preview?.includes('[truncated]') || JSON.stringify(entry.data || {}).includes('[truncated]');
@@ -2861,8 +2868,9 @@ function renderPane($, e, next) {
     if (control.attachmentNotice) composer.push(caption(`codex_attachment_notice_${id}`, control.attachmentNotice));
     const choice = deliveryChoice(selected, control);
     const choiceKey = `codex_delivery_choice_${id}`;
-    const choiceLabel = `${choice.checked ? '☑' : '☐'} 本轮回复发给 Claude`;
-    if (choice.locked || control.sending) composer.push(caption(choiceKey, choiceLabel));
+    const choiceLabel = `${choice.checked ? '☑' : '☐'} 最终回复`;
+    let choiceControl;
+    if (choice.locked || control.sending) choiceControl = caption(choiceKey, choiceLabel);
     else {
       const toggle = () => {
         if (control.sending || state.selected !== id || state.generation !== generation) return;
@@ -2874,8 +2882,19 @@ function renderPane($, e, next) {
         return invalidate($);
       };
       control.navigationActions.set(choiceKey, toggle);
-      composer.push(Button({ key: choiceKey, plain: true, label: choiceLabel, onPress: toggle }));
+      choiceControl = Button({ key: choiceKey, plain: true, label: choiceLabel, onPress: toggle });
     }
+    const threadCopyKey = `codex_copy_thread_id_${id}`;
+    const threadId = selected.thread_id;
+    const canCopyThread = typeof threadId === 'string' && threadId.trim();
+    composer.push(Box({ key: `codex_delivery_row_${id}`, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 'sm', children: [
+      hint(`${choiceKey}_hint`, choiceControl, '将本轮最终回复发给 Claude', 28),
+      ...(canCopyThread ? [copyButton(threadCopyKey, threadCopyKey, '复制线程 ID', (press = {}) => {
+        if (state.agents.find(agent => idOf(agent) === id)?.thread_id === threadId) {
+          copyWithFeedback($, id, threadCopyKey, press.surface ?? e.surface, threadId);
+        }
+      }, { alignTooltipRight: true })] : []),
+    ] }));
     composer.push(Box({ key: `codex_input_${id}`, flexDirection: 'column', width: '100%', alignItems: 'stretch', children: [Input({ key: `codex_message_${id}_${control.inputVersion}`, placeholder: '给代理发送消息', value: control.draft, rows: 3, ...(e.surface === 'desktop' ? {} : { submitLabel: '发送' }), onInput: control.actions.input, onSubmit: control.actions.submit })] }));
     const permission = ({ 'full-access': '完全访问', 'auto-review': '自动审查', ask: '需要批准' })[selected?.permissions_mode];
     const used = selected?.context_used_tokens, limit = selected?.context_limit_tokens;
@@ -3000,10 +3019,12 @@ function renderPane($, e, next) {
     ] : [])];
     const measuredShell = budget.cost(root([timeline(decorations)], e.props?.scroll, true));
     const spinnerCost = budget.cost(historySpinner);
-    const shellCost = { nodes: measuredShell.nodes + (historyBusy ? 0 : spinnerCost.nodes),
+    // Only one inline copy notice can be active. The shell's text slack
+    // already covers it, so only reserve the two possible nodes here.
+    const shellCost = { nodes: measuredShell.nodes + (historyBusy ? 0 : spinnerCost.nodes) + copyNoticeAllowance.nodes,
       depth: Math.max(measuredShell.depth, spinnerCost.depth + 5),
-      chars: measuredShell.chars + (historyBusy ? 0 : spinnerCost.chars) + 512,
-      wireChars: measuredShell.wireChars + (historyBusy ? 0 : spinnerCost.wireChars) + 512 };
+      chars: measuredShell.chars + (historyBusy ? 0 : spinnerCost.chars) + copyNoticeAllowance.chars,
+      wireChars: measuredShell.wireChars + (historyBusy ? 0 : spinnerCost.wireChars) + copyNoticeAllowance.wireChars };
     const paneLimit = RENDER_LIMIT;
     const coreLimit = useBands ? historyCoreLimit(shellCost, paneLimit) : paneLimit;
     const heldUpper = useBands && !page.adding && page.disclosurePrefix?.key === groups[0]?.key ? page.disclosurePrefix?.upper : null;

@@ -21,7 +21,7 @@ function authorized(value, token) {
 }
 
 export function createBroker({ controller, token, receipts = {}, saveReceipts = async () => {}, receiptStore,
-  deliveryStore, activity, onActivity = () => {}, onShutdown = () => {}, getHealth, requiredProtocol,
+  deliveryStore, activity, relay, routing, verifyCoordinationGrant, onActivity = () => {}, onShutdown = () => {}, getHealth, requiredProtocol,
   waitTimeoutMs = 25000 } = {}) {
   const journal = receiptStore ?? new MemoryReceipts(receipts, saveReceipts);
   const contextUploads = new ContextUploads();
@@ -45,12 +45,12 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
     return delivery.confirm(args, reportedFailures);
   };
 
-  const stopIfIdle = () => {
+  const stopIfIdle = (ownRequests = 1) => {
     if (stopping) return { stopped: true };
     const active = controller.hasActiveWork ? controller.hasActiveWork()
       : [...(controller.agents?.values() || [])].some(agent => activeStatuses.has(agent.status) || agent.pending_requests?.length);
     if (active) return { stopped: false, reason: 'active' };
-    if (actions.size || requests.size > 1 || contextUploads.pending) return { stopped: false, reason: 'busy' };
+    if (actions.size || requests.size > ownRequests || contextUploads.pending || relay?.hasPending() || controller.hasQueuedEvents?.()) return { stopped: false, reason: 'busy' };
     // No await separates the idle check from sealing admission. Mutation
     // dispatch and this check therefore share one atomic admission boundary.
     stopping = true;
@@ -82,6 +82,11 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
     }
     if (operation === 'idle_shutdown') return stopIfIdle();
     if (stopping) throw Object.assign(new Error('The idle session helper is restarting. Retry the request.'), { code: 'helper_restarting' });
+    if (operation === 'child_coordination') {
+      const threadId = await verifyCoordinationGrant(args.grant, args.tool);
+      return controller.handleCoordinationTool({ threadId, turnId: args.turnId, tool: args.tool, arguments: args.arguments, requestId, transport: 'mcp' });
+    }
+    if (operation === 'relay_finish') return relay.finish(args);
     if (operation === 'reserve_context') return { ticket: contextUploads.reserve(requestId, args.count, args.chars) };
     if (operation === 'discard_context') { contextUploads.discard(args.ticket); return {}; }
     if (['ui_list', 'ui_history', 'ui_detail', 'ui_revision'].includes(operation)) {
@@ -103,7 +108,7 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
         try { await delay(250, undefined, { signal }); }
         catch (error) { if (signal.aborted) return { cancelled: true }; throw error; }
       }
-      const batch = args.deliver && !waiting && !signal.aborted ? await delivery.claim({ channel: 'prompt' }) : { events: [] };
+      const batch = args.deliver && !waiting && !signal.aborted ? await delivery.claim({ channel: 'prompt', includeQueued: args.include_queued === true }) : { events: [] };
       if (signal.aborted && batch.delivery_id) {
         await delivery.release(batch.delivery_id);
         return { cancelled: true };
@@ -114,7 +119,8 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
         ? await controller.dispatch('list_agents', { includeModelDiagnostics: false }) : undefined;
       const pending_requests = pending?.agents?.flatMap(agent => agent.user_paused ? []
         : (agent.pending_requests || []).map(({ request_id }) => ({ agent_id: agent.agent_id, request_id })));
-      return { ...listed, ...(activity ? activity.list() : {}), ...(batch.busy ? { events: [], delivery_pending: true } : batch), waiting,
+      const outbound = args.relay && !signal.aborted ? await routing?.claim() : null;
+      return { ...listed, ...(outbound ? { relay: outbound } : {}), ...(activity ? activity.list() : {}), ...(batch.busy ? { events: [], delivery_pending: true } : batch), waiting,
         ...(pending_requests ? { pending_requests } : {}) };
     }
     if (operation === 'wait') {
@@ -144,7 +150,7 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
             if (!batch.busy && !active) {
               // A completion may enter the journal while an empty claim is
               // saving its lease. Claim it before reporting the tree idle.
-              if (controller.eventsAfter(0).length) continue;
+              if (controller.eventsAfter(0).some(event => event.delivery_mode !== 'queue')) continue;
               const anyActive = controller.hasActiveWork ? controller.hasActiveWork() : !!listed.agents?.some(agent => activeStatuses.has(agent.status) || agent.pending_requests?.length);
               return { idle: !anyActive, parent_idle: true, active: anyActive, events: [], agents: listed.agents || [] };
             }
@@ -183,10 +189,10 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
       }
       await journal.put(requestId, { operation, fingerprint, status: 'inflight' });
       let failure;
-      const action = START_ACTIONS.has(operation) ? { trackFailure: event => {
+      const action = { requestId, ...(START_ACTIONS.has(operation) ? { trackFailure: event => {
         failure = { seq: event.seq, eventFingerprint: requestFingerprint('event', event) };
         if (!signal.aborted) delivery.holdActionFailure(event.seq);
-      } } : undefined;
+      } } : {}) };
       const notice = (outcome, payload) => failure && action?.outcome === outcome
         ? { reportedFailure: { ...failure, resultFingerprint: requestFingerprint('action_result', payload) } } : {};
       let result;
@@ -212,7 +218,6 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
     if (req.method !== 'POST' || (upload ? !contextUploads.accepts(ticket) : req.url !== '/' || !authorized(req.headers.authorization, token))) {
       res.writeHead(403); res.end(); return;
     }
-    onActivity();
     const aborter = new AbortController();
     aborters.add(aborter);
     let finished;
@@ -237,6 +242,7 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
       }
       const text = Buffer.concat(chunks).toString('utf8');
       if (!upload) body = JSON.parse(text);
+      if (upload || body.operation !== 'health') onActivity(upload ? 'upload' : body.operation);
       const result = upload ? contextUploads.append(ticket, req.headers['x-context-offset'], text, length) : await dispatch(body, aborter.signal);
       if (!res.destroyed) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(withSummary(result))); }
     } catch (error) {
@@ -253,6 +259,7 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
   // A disconnected client may leave an accepted action saving its receipt.
   // Service ownership must outlive these handlers, not merely their sockets.
   server.drain = async () => { while (requests.size) await Promise.allSettled([...requests]); };
+  server.stopIfIdle = stopIfIdle;
   server.requestTimeout = 60000; server.headersTimeout = 10000;
   return server;
 }

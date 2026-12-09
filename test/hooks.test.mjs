@@ -11,25 +11,27 @@ const resultMessage = (result, tool_use_id = 'wait-1') => ({ role: 'user', conte
 
 async function setup(respond = () => ({}), history = [], userConfig = {}) {
   const { register } = await import('../hooks/register.js?' + randomUUID());
-  const handlers = new Map(), toolHandlers = [], appendHandlers = [], calls = [], envs = [], prompts = [], logs = [], registered = [], retained = [...history];
-  let timer, scans = 0, submit = async () => ({}), appendNote = async args => ({ message: args.message, uuid: 'note' });
+  const handlers = new Map(), toolHandlers = [], appendHandlers = [], calls = [], relayCalls = [], envs = [], prompts = [], sends = [], logs = [], registered = [], retained = [...history];
+  let timer, scans = 0, submit = async () => ({}), appendNote = async args => ({ message: args.message, uuid: 'note' }), send = async () => ({ isDelivered: true });
   register((event, filter, handler) => {
     if (event === 'session.append') appendHandlers.push({ filter, handler });
     else if (event === 'tool.call') toolHandlers.push(typeof filter === 'function' ? { handler: filter } : { filter, handler });
     else handlers.set(event, filter);
   }, userConfig);
   const $ = {
-    session: { id: async () => 'owner', cwd: async () => '/workspace', messages: async () => { scans++; return retained; }, append: args => appendNote(args) },
+    session: { id: async () => 'owner', cwd: async () => '/workspace', messages: async () => { scans++; return retained; }, append: args => appendNote(args), send: args => { sends.push(args); return send(args); } },
     env: { get: async () => undefined }, plugin: { root: '/plugin' },
     tool: { register: async tool => { registered.push(tool); } }, clock: { every: (_, callback) => { timer = callback; } }, ui: { status: async () => {}, invalidate: () => {}, log: (text, options) => { logs.push({ text, options }); } },
     prompt: { submit: args => { prompts.push(args); return submit(args); } },
     process: { run: async (_, options) => {
-      const body = JSON.parse(options.stdin); calls.push(body); envs.push(options.env);
+      const body = JSON.parse(options.stdin);
+      if (body.operation.startsWith('relay_')) relayCalls.push(body);
+      else { calls.push(body); envs.push(options.env); }
       return { stdout: JSON.stringify(await respond(body, calls.length)), exitCode: 0 };
     } },
   };
   const h = {
-    calls, envs, prompts, logs, registered, retained, appendHandlers, handlers, get scans() { return scans; }, setSubmit: fn => { submit = fn; }, setAppendNote: fn => { appendNote = fn; }, setLog: fn => { $.ui.log = fn; },
+    calls, relayCalls, envs, prompts, sends, logs, registered, retained, appendHandlers, handlers, get scans() { return scans; }, setSubmit: fn => { submit = fn; }, setAppendNote: fn => { appendNote = fn; }, setSend: fn => { send = fn; }, setLog: fn => { $.ui.log = fn; },
     start: () => handlers.get('session.start')($, {}, async e => e), observe: () => timer(),
     emit: (name, args = {}) => handlers.get(name)($, args, async e => e),
     step: async (args, downstream = async function* () {}, signal) => {
@@ -255,7 +257,9 @@ test('queued prompt owns delivery until final append, renews lease, and lets too
   h.setSubmit(() => queued.promise); await h.start(); await h.observe();
   assert.equal(h.prompts.length, 1); assert.ok(h.prompts[0].text.startsWith(EVENT_PREFIX));
   assert.equal((await h.call('wait_agent')).notificationPending, true);
-  await h.observe(); assert.deepEqual(h.calls.at(-1).args, { deliver: false, lease_id: 'p1' });
+  await h.observe();
+  assert.equal(h.calls.at(-1).args.deliver, false);
+  assert.equal(h.calls.at(-1).args.lease_id, 'p1');
   queued.resolve({}); await tick(); assert.equal(h.calls.some(x => x.operation === 'confirm'), false);
   await h.append({ role: 'user', content: h.prompts[0].text }, { door: 'prompt' }); assert.equal(h.calls.at(-1).operation, 'confirm');
   assert.deepEqual(h.logs, []);
@@ -355,6 +359,227 @@ test('a wait result is confirmed before the same boundary observes again', async
   assert.equal(notes, 0);
   await h.emit('turn.complete', { turnId: 'turn', reason: 'answer' }); await tick();
   assert.deepEqual(h.prompts, []);
+});
+
+test('a queued Codex message stays out of a busy Claude turn including its wait result', async () => {
+  const pending = { ...event(12), kind: 'message', delivery: 'queue', message: 'queued for the next turn' };
+  let offered = false;
+  const h = await setup(body => {
+    if (body.operation === 'wait') return { events: [event()], delivery_id: 'wait' };
+    if (body.operation === 'observe' && body.args.deliver && body.args.include_queued && !offered) {
+      offered = true;
+      return { events: [pending], delivery_id: 'queued' };
+    }
+    return {};
+  });
+  h.setAppendNote(async () => assert.fail('queued message entered the running turn'));
+  await h.start();
+  await h.emit('turn.start', { turnId: 'turn' });
+  await h.toolStep(undefined, [WAIT_TOOL]);
+  const waited = await h.call('wait_agent', { tool_use_id: 'wait-1' });
+  assert.deepEqual(waited.events, [event()]);
+  await h.append(resultMessage(waited));
+  assert.equal(h.calls.at(-1).args.include_queued, false);
+  assert.equal(offered, false);
+  assert.deepEqual(h.prompts, []);
+  await h.emit('turn.complete', { turnId: 'turn', reason: 'answer' });
+  await tick();
+  const message = { role: 'user', content: h.prompts[0].text };
+  assert.deepEqual(messageDeliveries(message, { prompt: true })[0].events, [pending]);
+  await h.append(message, { door: 'prompt' });
+  await h.observe();
+  assert.equal(h.prompts.length, 1);
+  assert.deepEqual(h.calls.filter(call => call.operation === 'confirm').map(call => call.args.observations[0].delivery_id), ['wait', 'queued']);
+});
+
+test('an idle delivery claim is released if a turn starts during the observation', async () => {
+  const observation = deferred();
+  const h = await setup(body => body.operation === 'observe' ? observation.promise : {});
+  h.setAppendNote(async () => assert.fail('idle claim entered a newer turn'));
+  await h.start();
+  const observed = h.observe();
+  await tick();
+  await h.emit('turn.start', { turnId: 'new-turn' });
+  observation.resolve({ events: [{ ...event(), delivery: 'queue' }], delivery_id: 'idle-claim' });
+  await observed;
+  assert.deepEqual(h.prompts, []);
+  assert.equal(h.calls.at(-1).operation, 'release');
+  assert.equal(h.calls.at(-1).args.delivery_id, 'idle-claim');
+});
+
+test('peer relay publishes ordered main-loop presence and heartbeats the current transition', async () => {
+  const busy = deferred();
+  const h = await setup(body => body.operation === 'relay_presence' && body.args.state === 'busy' ? busy.promise : {});
+  await h.start();
+  const { check_registration, ...initial } = h.relayCalls[0].args;
+  assert.equal(check_registration, true);
+  assert.equal(initial.state, 'idle');
+  assert.equal(initial.turn_id, null);
+  assert.ok(initial.instance);
+  await h.emit('turn.start', { agentId: 'child', turnId: 'child-turn' });
+  await h.emit('turn.complete', { agentId: 'child', turnId: 'child-turn', reason: 'answer' });
+  assert.equal(h.relayCalls.length, 1);
+  const starting = h.emit('turn.start', { turnId: 'main' });
+  await tick();
+  const completing = h.emit('turn.complete', { turnId: 'main', reason: 'answer' });
+  await tick();
+  assert.deepEqual(h.relayCalls.map(({ args }) => args.state), ['idle', 'busy']);
+  busy.resolve({});
+  await Promise.all([starting, completing]);
+  await tick();
+  assert.deepEqual(h.calls.at(-1).args.presence, { state: 'idle', turn_id: 'main', instance: initial.instance });
+  await h.emit('session.end');
+  assert.deepEqual(h.relayCalls.map(({ args }) => args), [
+    { ...initial, check_registration: true }, { state: 'busy', turn_id: 'main', instance: initial.instance },
+    { state: 'idle', turn_id: 'main', instance: initial.instance },
+    { state: 'ended', turn_id: 'main', instance: initial.instance },
+  ]);
+});
+
+test('a failed presence transition retries from the observer without changing its instance', async () => {
+  let reachable = false;
+  const h = await setup(body => body.operation === 'relay_presence' && !reachable ? { offline: true } : {});
+  await h.start();
+  reachable = true;
+  await h.observe();
+  await tick();
+  await h.observe();
+  assert.equal(h.relayCalls.length, 2);
+  assert.deepEqual(h.relayCalls[0].args, h.relayCalls[1].args);
+  const { check_registration, ...presence } = h.relayCalls[0].args;
+  assert.equal(check_registration, true);
+  assert.deepEqual(h.calls.at(-1).args.presence, presence);
+});
+
+test('a session without prior agents stops polling until its first agent operation', async () => {
+  const operations = [];
+  const h = await setup(body => {
+    operations.push(body.operation);
+    if (body.operation === 'relay_presence' && body.args.check_registration) return { registered: false };
+    if (body.operation === 'observe' && !body.args.relay) return { offline: true };
+    return {};
+  });
+  await h.start();
+  await h.observe();
+  await h.emit('turn.start', { turnId: 'before-first-agent' });
+  await h.observe();
+  assert.deepEqual(operations, ['relay_presence', 'observe']);
+  await h.call('spawn_agent', { context_mode: 'none', message: 'new task' });
+  assert.deepEqual(operations, ['relay_presence', 'observe', 'relay_presence', 'spawn_agent']);
+  const presence = { state: 'busy', turn_id: 'before-first-agent', instance: h.relayCalls[0].args.instance };
+  assert.deepEqual(h.relayCalls[1].args, presence);
+  await h.observe();
+  assert.equal(h.calls.at(-1).args.relay, true);
+  assert.deepEqual(h.calls.at(-1).args.presence, presence);
+});
+
+const peerRelay = { id: 'send-id', claimToken: 'claim-token', to: 'recipient-session', message: 'message from Codex' };
+const relayFinishes = h => h.relayCalls.filter(call => call.operation === 'relay_finish').map(call => call.args);
+
+test('native relay progresses during a wait and retries only its receipt', async () => {
+  const pending = deferred(), native = deferred();
+  let reports = 0;
+  const h = await setup(body => {
+    if (body.operation === 'wait') return pending.promise;
+    if (body.operation === 'observe' && body.args.relay && !reports) return { relay: peerRelay };
+    if (body.operation === 'relay_finish' && !reports++) return { offline: true };
+    return {};
+  });
+  h.setSend(() => native.promise);
+  await h.start();
+  await h.emit('turn.start', { turnId: 'main' });
+  const wait = h.call('wait_agent', { timeout_ms: 0 });
+  await tick();
+  await h.observe();
+  await h.observe();
+  assert.equal(h.calls.at(-1).args.deliver, false);
+  assert.deepEqual(h.sends, [{ to: { sessionId: peerRelay.to }, text: peerRelay.message }]);
+  assert.deepEqual(relayFinishes(h), []);
+  native.resolve({ isDelivered: true });
+  await tick();
+  await h.observe();
+  await tick();
+  const receipt = { id: peerRelay.id, claimToken: peerRelay.claimToken, status: 'sent' };
+  assert.deepEqual(relayFinishes(h), [receipt, receipt]);
+  assert.equal(h.sends.length, 1);
+  assert.deepEqual(h.prompts, []);
+  pending.resolve({ pending: true });
+  await wait;
+});
+
+test('native relay records host non-delivery or uncertainty without sending again', async () => {
+  for (const [send, outcome] of [
+    [async () => ({ isDelivered: false, reason: 'recipient unavailable' }), { status: 'not_delivered', reason: 'recipient unavailable' }],
+    [async () => { throw new Error('unknown transport outcome'); }, { status: 'unknown' }],
+  ]) {
+    const h = await setup(body => body.operation === 'observe' && body.args.relay ? { offline: true, relay: peerRelay } : {});
+    h.setSend(send);
+    await h.start();
+    await h.observe();
+    await tick();
+    assert.deepEqual(h.sends, [{ to: { sessionId: peerRelay.to }, text: peerRelay.message }]);
+    assert.deepEqual(relayFinishes(h), [{ id: peerRelay.id, claimToken: peerRelay.claimToken, ...outcome }]);
+    assert.deepEqual(h.prompts, []);
+  }
+});
+
+test('a claim that arrives after the source is interrupted is deferred without a native send', async () => {
+  const observation = deferred();
+  const h = await setup(body => body.operation === 'observe' && body.args.relay ? observation.promise : {});
+  await h.start();
+  await h.emit('turn.start', { turnId: 'main' });
+  const observed = h.observe();
+  await tick();
+  await h.emit('turn.complete', { turnId: 'main', reason: 'aborted', isAborted: true });
+  observation.resolve({ relay: peerRelay });
+  await observed;
+  await tick();
+  assert.deepEqual(h.sends, []);
+  assert.deepEqual(relayFinishes(h), [{ id: peerRelay.id, claimToken: peerRelay.claimToken, status: 'defer' }]);
+  await h.observe();
+  assert.equal(h.calls.at(-1).args.relay, false);
+  assert.equal(h.calls.at(-1).args.presence.state, 'idle');
+});
+
+test('a new claim can send after the receipt of an unattempted defer is lost', async () => {
+  const firstObservation = deferred(), delayedDefer = deferred(), native = deferred();
+  const newClaim = { ...peerRelay, claimToken: 'new-claim' };
+  let resumed = false, deferReports = 0, finished = false;
+  const h = await setup(body => {
+    if (body.operation === 'observe' && body.args.relay) {
+      if (!resumed) return firstObservation.promise;
+      if (!finished) return { relay: newClaim };
+    }
+    if (body.operation === 'relay_finish') {
+      if (body.args.status === 'defer') {
+        deferReports++;
+        return deferReports === 1 ? { offline: true } : delayedDefer.promise;
+      }
+      finished = true;
+    }
+    return {};
+  });
+  h.setSend(() => native.promise);
+  await h.start();
+  await h.emit('turn.start', { turnId: 'before-stop' });
+  const first = h.observe();
+  await tick();
+  await h.emit('turn.complete', { turnId: 'before-stop', reason: 'aborted', isAborted: true });
+  firstObservation.resolve({ relay: peerRelay });
+  await first;
+  await tick();
+  resumed = true;
+  await h.emit('turn.start', { turnId: 'after-stop' });
+  await h.observe();
+  assert.equal(h.sends.length, 1);
+  delayedDefer.resolve({});
+  await tick();
+  await h.observe();
+  assert.equal(h.sends.length, 1);
+  native.resolve({ isDelivered: true });
+  await tick();
+  const defer = { id: peerRelay.id, claimToken: peerRelay.claimToken, status: 'defer' };
+  assert.deepEqual(relayFinishes(h), [defer, defer, { id: peerRelay.id, claimToken: newClaim.claimToken, status: 'sent' }]);
 });
 
 const pauseReceipt = (target = { agent_id: 'agent' }) => ({ seq: 12, ...target, kind: 'user_action_receipt', origin: 'user', action: 'interrupt', phase: 'confirmed' });

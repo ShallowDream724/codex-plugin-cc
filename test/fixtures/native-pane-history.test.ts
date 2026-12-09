@@ -9,7 +9,7 @@ for (const count of [0, 1, 120]) {
     on('session.id', () => ({ value: 'offline-pane-history' }));
     on('session.cwd', () => ({ value: 'C:/offline-pane-test' }));
 
-    const agent = { agent_id: 'history-agent', name: 'History agent', status: 'completed' };
+    const agent = { agent_id: 'history-agent', thread_id: '0198c652-2df1-7300-b773-04bb82d260d3', name: 'History agent', status: 'completed' };
     const sends = [];
     let revision = 1, liveEntries = [];
     const entries = Array.from({ length: count }, (_, index) => ({
@@ -44,6 +44,8 @@ for (const count of [0, 1, 120]) {
       const composerKey = `codex_message_${agent.agent_id}_0`;
       const composer = await pane.findAll({ type: 'Input' });
       expect(composer.some(input => input.key === composerKey)).toBe(true);
+      const buttons = await pane.findAll({ type: 'Button' });
+      expect(buttons.find(button => button.key === `codex_copy_thread_id_${agent.agent_id}`)?.props.label.trim()).toBe('复制线程 ID');
 
       const markdown = await pane.findAll({ type: 'Markdown' });
       if (count) expect(markdown.some(node => node.props.text.includes(`Saved message ${count}\n`))).toBe(true);
@@ -71,9 +73,9 @@ for (const count of [0, 1, 120]) {
       if (!count) {
         const key = `codex_delivery_choice_${agent.agent_id}`;
         const checkbox = async () => (await pane.findAll({ type: 'Button' })).find(button => button.key === key);
-        expect((await checkbox())?.props.label).toBe('☐ 本轮回复发给 Claude');
+        expect((await checkbox())?.props.label).toBe('☐ 最终回复');
         expect(await pane.press({ key })).toEqual({ element: key });
-        expect((await checkbox())?.props.label).toBe('☑ 本轮回复发给 Claude');
+        expect((await checkbox())?.props.label).toBe('☑ 最终回复');
         expect(sends).toHaveLength(0);
         await pane.input({ key: composerKey, text: '整理后发给 Claude', kind: 'submit' });
         expect(sends).toEqual([{ target: agent.agent_id, message: '整理后发给 Claude', expected_turn_id: null, report_to_parent: true }]);

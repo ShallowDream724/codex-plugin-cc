@@ -5,7 +5,7 @@ import { fileChangePage } from '../shared/file-changes.mjs';
 import { copyIcon, copyFileIcon } from '../hooks/tool-icons.js';
 
 const nodes = tree => tree && typeof tree === 'object' ? [tree, ...(tree.props?.children || []).flatMap(nodes)] : [];
-async function fixture(t, entries, copy, detail, toast) {
+async function fixture(t, entries, copy, detail, toast, agent = { agent_id: 'a', status: 'completed' }) {
   const hooks = [], timers = [], requests = [], scrollCalls = [], stateWrites = [], notices = [];
   const turns = entries.filter(entry => entry.message?.is_final).map(entry => ({ id: entry.turn_id, status: 'completed' }));
   const $ = {
@@ -15,7 +15,7 @@ async function fixture(t, entries, copy, detail, toast) {
     session: { id: async () => 'session', cwd: async () => 'C:/work' }, env: { get: async () => undefined }, plugin: { root: 'C:/plugin' },
     process: { run: async (_argv, options) => {
       const { operation, args } = JSON.parse(options.stdin); requests.push({ operation, args });
-      const value = operation === 'ui_list' ? { agents: [{ agent_id: 'a', status: 'completed' }] }
+      const value = operation === 'ui_list' ? { agents: [agent] }
         : operation === 'ui_revision' ? { revision: 1, entries, turns }
         : operation === 'ui_detail' ? await detail(args) : { entries: [], next_cursor: null };
       return { stdout: JSON.stringify(value), exitCode: 0 };
@@ -31,6 +31,42 @@ const final = (id, turnId = 't') => ({ id, turn_id: turnId, type: 'agentMessage'
 const hasText = (all, value) => all.some(n => n.type === 'Text' && n.props.children.includes(value));
 const copyGraphic = (all, key) => all.find(n => n.props.key === `${key}_graphic`);
 const desktopNodeCount = node => 1 + (node.props?.children ?? []).reduce((sum, child) => sum + desktopNodeCount(child), 0);
+
+test('the native thread ID copies from the final-reply row while the checkbox is locked', async t => {
+  const threadId = '0198c652-2df1-7300-b773-04bb82d260d3', copies = [];
+  const agent = { agent_id: 'a', thread_id: threadId, status: 'running', turn_origin: 'parent', turn_id: 't' };
+  const f = await fixture(t, [], async value => { copies.push(value); return { isCopied: true }; }, undefined, undefined, agent);
+  const key = 'codex_copy_thread_id_a';
+  const row = async surface => (await f.draw(surface)).find(node => node.props.key === 'codex_delivery_row_a');
+  const [desktopChoice, desktopCopy] = (await row('desktop')).props.children;
+  const locked = nodes(desktopChoice).find(node => node.props.key === 'codex_delivery_choice_a');
+  assert.equal(locked.type, 'Text');
+  assert.deepEqual(locked.props.children, ['☑ 最终回复']);
+  assert.ok(hasText(nodes(desktopChoice), '将本轮最终回复发给 Claude'));
+  assert.ok(copyGraphic(nodes(desktopCopy), key));
+  const before = [f.stateWrites.length, f.scrollCalls.length, f.requests.length];
+  await f.press(key);
+  assert.deepEqual(copies, [{ text: threadId, surface: 'desktop' }]);
+  assert.deepEqual(f.notices, ['已复制']);
+  assert.deepEqual([f.stateWrites.length, f.scrollCalls.length, f.requests.length], before);
+
+  const terminalCopy = (await row('terminal')).props.children[1];
+  assert.equal(terminalCopy.type, 'Button');
+  assert.equal(terminalCopy.props.label, '复制线程 ID');
+  await f.press(key, 'terminal');
+  assert.deepEqual(copies.at(-1), { text: threadId, surface: 'terminal' });
+  assert.equal((await row('terminal')).props.children[1].props.label, '已复制');
+});
+
+test('an old agent summary without a thread ID keeps its checkbox and offers no copy action', async t => {
+  const f = await fixture(t, [], () => assert.fail('an unknown native thread ID cannot be copied'));
+  for (const surface of ['desktop', 'terminal']) {
+    const row = (await f.draw(surface)).find(node => node.props.key === 'codex_delivery_row_a');
+    const [choice] = row.props.children;
+    assert.equal(row.props.children.length, 1);
+    assert.equal(nodes(choice).find(node => node.type === 'Button').props.label, '☐ 最终回复');
+  }
+});
 
 test('desktop copy keeps its press handle during layout changes and reports completion outside the pane', async t => {
   const raw = '## 原文\r\n保留 **Markdown**';

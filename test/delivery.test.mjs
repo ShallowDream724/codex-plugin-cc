@@ -221,6 +221,76 @@ test('an undelivered note identical to its own final answer is represented once 
   assert.deepEqual((await store.claim()).events, batch.events);
 });
 
+test('merged note receipts require the exact retained final across release, restart and partial confirmation', async t => {
+  const directory = await temp(t), c = controller(0), retained = [];
+  const note = { kind: 'message', agent_id: 'a', turn_id: 't', message: 'Report saved.' };
+  c.events = [
+    { ...note, seq: 1, delivery_mode: 'queue', coordination_id: 'queued-note' },
+    { ...note, seq: 2, delivery_mode: 'steer', coordination_id: 'steered-note' },
+    { ...note, seq: 3, message: 'A separate update.', delivery_mode: 'steer', coordination_id: 'separate-note' },
+    { seq: 4, kind: 'completed', agent_id: 'a', turn_id: 't', result: note.message },
+  ];
+  const options = { directory, controller: c, onRetained: id => retained.push(id) };
+  const idle = { channel: 'prompt', includeQueued: true };
+  const first = await DeliveryStore.open(options);
+  const batch = await first.claim(idle);
+  assert.deepEqual(batch.events.map(event => event.seq), [3, 4]);
+  assert.equal(batch.more, false);
+  assert.deepEqual(c.events.map(event => event.seq), [1, 2, 3, 4]);
+  assert.deepEqual(retained, []);
+  await first.release(batch.delivery_id);
+
+  const restarted = await DeliveryStore.open(options);
+  const replay = await restarted.claim(idle);
+  assert.deepEqual(replay.events, batch.events);
+  await assert.rejects(restarted.confirm({ observations: [{ delivery_id: replay.delivery_id, sequences: [1] }] }), /outside its delivery/);
+  const [separate, final] = replay.events;
+  const partial = await restarted.confirm({ observations: [{ delivery_id: replay.delivery_id, events: [separate, { ...final, result: 'Rewritten answer.' }] }] });
+  assert.deepEqual(partial.rejected, [{ delivery_id: replay.delivery_id, sequences: [4] }]);
+  assert.deepEqual(retained, ['separate-note']);
+  assert.deepEqual(c.events.map(event => event.seq), [1, 2, 4]);
+
+  const reopened = await DeliveryStore.open(options);
+  await reopened.confirm({ observations: [{ delivery_id: replay.delivery_id, sequences: [4], events: [final] }] });
+  assert.deepEqual(retained.sort(), ['queued-note', 'separate-note', 'steered-note']);
+  assert.deepEqual(c.events, []);
+  assert.deepEqual((await reopened.claim(idle)).events, []);
+});
+
+test('an ineligible queued note keeps its own idle delivery after a matching final is retained by a wait', async () => {
+  const c = controller(0), retained = [];
+  c.events = [
+    { seq: 1, kind: 'message', agent_id: 'a', turn_id: 't', message: 'Report saved.', delivery_mode: 'queue', coordination_id: 'queued-note' },
+    { seq: 2, kind: 'completed', agent_id: 'a', turn_id: 't', result: 'Report saved.' },
+  ];
+  const store = new DeliveryStore({ controller: c, onRetained: id => retained.push(id) });
+  const waiting = await store.claim({ channel: 'wait' });
+  assert.deepEqual(waiting.events.map(event => event.seq), [2]);
+  await store.confirm({ observations: [{ delivery_id: waiting.delivery_id, events: waiting.events }] });
+  assert.deepEqual(retained, []);
+  const idle = await store.claim({ channel: 'prompt', includeQueued: true });
+  assert.deepEqual(idle.events.map(event => event.seq), [1]);
+  await store.confirm({ observations: [{ delivery_id: idle.delivery_id, events: idle.events }] });
+  assert.deepEqual(retained, ['queued-note']);
+});
+
+test('a note and its matching final on different pages retain independent deliveries', async () => {
+  const c = controller(0), retained = [], message = 'x'.repeat(70000);
+  c.events = [
+    { seq: 1, kind: 'message', agent_id: 'a', turn_id: 't', message, delivery_mode: 'steer', coordination_id: 'note' },
+    { seq: 2, kind: 'completed', agent_id: 'a', turn_id: 't', result: message },
+  ];
+  const store = new DeliveryStore({ controller: c, onRetained: id => retained.push(id) });
+  const first = await store.claim();
+  assert.deepEqual(first.events.map(event => event.seq), [1]);
+  assert.equal(first.more, true);
+  await store.confirm({ observations: [{ delivery_id: first.delivery_id, events: first.events }] });
+  assert.deepEqual(retained, ['note']);
+  const second = await store.claim();
+  assert.deepEqual(second.events.map(event => event.seq), [2]);
+  assert.equal(second.more, false);
+});
+
 test('partial or rewritten host results cannot erase unrelated events', async () => {
   const c = controller(), store = new DeliveryStore({ controller: c });
   const batch = await store.claim();

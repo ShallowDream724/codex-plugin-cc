@@ -1,6 +1,6 @@
 # Claude 会收到什么
 
-代理摘要通过 `parent_notification.status` 区分主动汇报工具可用（`available`）、不可用（`unavailable`）和原线程登记信息尚未核实（`unknown`）。用户勾选“本轮回复发给 Claude”并成功发送消息后，`final_report_pending` 表示该用户轮将在成功时交付最终回复。接管无主动汇报工具的原生线程时，限制说明为 `This Codex thread was created without the plugin’s notify_parent tool. Codex cannot add it when resuming a thread. Use the sidebar option to share the final reply with Claude.`，即“该线程创建时未登记此工具，恢复线程时无法补加，可在侧栏选择转交最终回复”。
+用户勾选「最终回复」并成功发送后，`final_report_pending` 表示该用户轮成功结束时会把最终回复发给 Claude。Codex 可在自己的轮次里显式发消息或查询投递状态，字段见[从 Codex 发消息](#codex-coordination)。
 
 日常调用从[工具说明](#tools)和[调度 Skill](#skill)看起。模型或线程续接失败时，直接看[模型故障](#models)或[其他报错](#errors)。[工具结果与通知](#results)列出 Codex 在什么时候把什么内容交给 Claude。
 
@@ -9,6 +9,7 @@
 | 想审核的内容 | 位置 |
 | --- | --- |
 | Claude 可以用哪些工具，每个参数怎么解释 | [9 个工具及其字段](#tools) |
+| Codex 怎样明确发给哪个 Claude 会话，如何查询回执 | [从 Codex 发消息](#codex-coordination) |
 | 插件怎样指导 Claude 派发、选模型、等待和续接 | [调度 Skill](#skill) · [4 条模型选型说明](#selection) |
 | Claude 会收到哪些回复、通知、审批和状态 | [工具结果与通知](#results) |
 | 旧 Astra 已隐藏，或模型在列表里但账号调用失败 | [模型故障与真实格式的模拟返回](#models) |
@@ -36,7 +37,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 | `model` | 可选，字符串 | Choose an ID from list_models for a regular agent. Omit for the default role. | 为普通代理选用 `list_models` 返回的模型 ID。使用 `default` 角色时省略此字段。 |
 | `reasoning_effort` | 可选，字符串 | Choose a supported effort for the selected model. Omit for the default role. | 选择该模型支持的推理档位。使用 `default` 角色时省略此字段。 |
 
-来源 `hooks/register.js:10`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__send_message`
 
@@ -49,7 +50,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 | `target` | 必填，字符串 | Agent ID from list_agents or spawn_agent. | 由 `list_agents` 或 `spawn_agent` 返回的代理 ID。 |
 | `message` | 必填，字符串 | — | — |
 
-来源 `hooks/register.js:11`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__followup_task`
 
@@ -62,7 +63,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 | `target` | 必填，字符串 | Agent ID, native thread ID, or `codex://threads/<id>`. | 代理 ID、原生线程 ID 或 `codex://threads/<id>`。 |
 | `message` | 必填，字符串 | — | — |
 
-来源 `hooks/register.js:12`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__wait_agent`
 
@@ -74,7 +75,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 |---|---|---|---|
 | `timeout_ms` | 可选，整数，`0` 到 `3600000`（含两端，毫秒） | Limit this wait only; agents keep running. Omit to wait for an event. | 只限制本次等待的时长，代理会继续运行。省略时持续等待事件。 |
 
-来源 `hooks/register.js:13`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__list_agents`
 
@@ -84,7 +85,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 
 输入为空对象 `{}`。
 
-来源 `hooks/register.js:14`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__interrupt_agent`
 
@@ -96,7 +97,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 |---|---|---|---|
 | `target` | 必填，字符串 | Agent ID from list_agents or spawn_agent. | 由 `list_agents` 或 `spawn_agent` 返回的代理 ID。 |
 
-来源 `hooks/register.js:15`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__close_agent`
 
@@ -111,7 +112,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 | `except` | 可选，字符串数组 | IDs to keep; only with targets: all. | 要保留的代理 ID，仅在 `targets` 为 `all` 时使用。 |
 | `except[]` | 数组元素，字符串 | Agent ID from list_agents or spawn_agent. | 由 `list_agents` 或 `spawn_agent` 返回的代理 ID。 |
 
-来源 `hooks/register.js:16`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__answer_agent`
 
@@ -125,7 +126,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 | `request_id` | 必填，字符串 | — | — |
 | `answer` | 必填，对象 | Object matching the event’s reply_format. | 符合事件中 `reply_format` 所指定结构的对象。 |
 
-来源 `hooks/register.js:17`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
 
 ### `mcp__codex-subagents__list_models`
 
@@ -135,7 +136,53 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 
 输入为空对象 `{}`。
 
-来源 `hooks/register.js:18`，`TOOLS`。
+来源 `hooks/register.js`，`TOOLS`。
+
+<a id="codex-coordination"></a>
+
+## 从 Codex 发消息
+
+直接接入 Claude 的 Codex 可以使用以下两个工具，普通代理与默认只读探子均支持。新线程使用原生动态工具。旧线程恢复时通过 `mcp__claude_messaging__notify_parent` 或 `mcp__claude_messaging__list_delegations` 补齐。线程原有的旧版 `notify_parent` 签名只接收 `message`，需要显式选择委派或交付方式时，使用插件 MCP 提供的完整版本。
+
+### `notify_parent`
+
+**原文**　Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat.
+
+**中文**　向分配任务的 Claude 会话主动发送一条消息。仅分享准备发给该会话的内容。
+
+| 字段 | 是否必填与取值 | 原文 | 中文 |
+|---|---|---|---|
+| `message` | 必填，非空字符串 | — | 要发送的正文。 |
+| `reply_to` | 可选，委派引用 | Delegation reference from the current task or list_delegations. Omit to reply to your current Claude task. | 使用当前任务或 `list_delegations` 返回的引用。对正在执行的 Claude 任务直接回报时可省略。 |
+| `delivery` | 可选，`steer` 或 `queue` | Use steer for time-sensitive coordination or queue for delivery after the current Claude turn. | 时间敏感的消息用 `steer` 尽早发给 Claude。默认 `queue`，等收件方当前轮结束后交付。 |
+
+例如在侧栏开启的私人轮次中，先调用 `list_delegations` 确认目标，再用 `{"message":"The export check passed.","reply_to":"D1","delivery":"queue"}` 向相应的 Claude 会话发送正文。任务处理可在工具返回后继续。普通代理如需等 Claude 回答，使用原生 `request_user_input`。
+
+### `list_delegations`
+
+**原文**　List Claude delegations on this Codex thread to identify a prior task when replying, or check the delivery status of a message with message_id.
+
+**中文**　列出本 Codex 线程的 Claude 委派，便于回复较早的任务。提供 `message_id` 时查询消息投递状态。
+
+| 字段 | 是否必填与取值 | 原文 | 中文 |
+|---|---|---|---|
+| `limit` | 可选，整数，1–50，默认 20 | — | 本页最多返回的委派数量。 |
+| `cursor` | 可选，委派引用 | The next_cursor from an earlier list_delegations result. | 使用前一页结果的 `next_cursor`。 |
+| `message_id` | 可选，单独提供 | A message_id returned by notify_parent. Omit to list delegations. | 使用 `notify_parent` 返回的回执 ID。省略时列出委派。 |
+
+列表只显示本线程已被 Codex 接收的委派，最近的在前。`next_cursor: null` 表示已到末页。示例 `{"delegations":[{"ref":"D1","summary":"Check the Windows export.","created_at_ms":1788264000000}],"next_cursor":null}`。任务引用属于原生线程，后续可用来选择该线程上不同 Claude 会话交办的任务。
+
+`notify_parent` 返回 `status`，已登记的消息另有 `message_id`。用 `list_delegations({"message_id":"…"})` 查询同一条消息，可一并取得可用的 `reason`。
+
+| `status` | 含义 |
+|---|---|
+| `queued` | 已登记，等待可用交付时机或宿主确认。 |
+| `sent` | 当前会话已保留消息，或跨会话时 Claude 宿主的原生 `session.send` 已确认接收。模型是否读到取决于后续宿主调度。 |
+| `not_delivered` | 宿主返回 `isDelivered: false` 时附上宿主给出的原因。若插件因收件方长期失联而终止排队，会明确写出尚未提交给宿主。 |
+| `unknown` | 投递结果无法确认，或该线程下查不到此回执。结果不明的原生发送不会被自动重发。 |
+| `unavailable` | 跨会话 `queue` 暂时无法取得收件方的轮次状态，本次未发送。 |
+
+来源 `runtime/parent-notification.mjs`、`runtime/agents.mjs`、`runtime/claude-routing.mjs` 和 `hooks/relay.js`。
 
 <a id="skill"></a>
 
@@ -244,6 +291,8 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
   "turn_id": "019c18e6-eb69-74ba-8279-f7edc03e5a9d",
   "error": null,
   "turn_origin": "parent",
+  "delegation_ref": "D1",
+  "final_report_pending": false,
   "context_source": "claude",
   "user_paused": false,
   "user_control_status": null,
@@ -265,16 +314,16 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
 
 ### `send_message`
 
-运行中，Codex 接收对当前轮次的指导消息。
+运行中，Codex 接收对当前轮次的指导消息，成功回执包含该消息的委派引用。
 
 ```json
-{"agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","status":"steered","turn_id":"019c18e6-eb69-74ba-8279-f7edc03e5a9d"}
+{"agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","status":"steered","turn_id":"019c18e6-eb69-74ba-8279-f7edc03e5a9d","delegation_ref":"D2"}
 ```
 
 空闲时，消息已写入原生线程历史，未因此启动新轮。
 
 ```json
-{"agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","status":"stored","model_turn_started":false}
+{"agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","status":"stored","model_turn_started":false,"delegation_ref":"D3"}
 ```
 
 `send_message` 与 `followup_task` 都可能在引导消息得到确认前碰上该轮结束。本候选返回 `steer_unconfirmed`，意为消息结果未确认，应检查同一代理再重试。
@@ -290,19 +339,19 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
 空闲时沿用原生线程开新轮，返回代理当前状态。`context_source` 沿用原值，本次结果不再带初始 `context_snapshot`。
 
 ```json
-{"id":"6264227e-386f-4c8c-b3f9-0d830d022b46","agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","thread_id":"019c18e6-e7c0-7550-b2a7-54b131373b88","name":"export-review","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18e9-c9c6-7be3-b00d-19bc627765c1","error":null,"turn_origin":"parent","context_source":"claude","user_paused":false,"user_control_status":null,"pending_requests":[]}
+{"id":"6264227e-386f-4c8c-b3f9-0d830d022b46","agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","thread_id":"019c18e6-e7c0-7550-b2a7-54b131373b88","name":"export-review","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18e9-c9c6-7be3-b00d-19bc627765c1","error":null,"turn_origin":"parent","delegation_ref":"D4","final_report_pending":false,"context_source":"claude","user_paused":false,"user_control_status":null,"pending_requests":[]}
 ```
 
 已归属本会话的运行中代理返回前述 `steered` 或 `steer_unconfirmed` 小回执。若 `followup_task` 成功在仍运行的私有轮次中分配父级工作，该轮改归父级，之后的结果可交付 Claude；这条操作此前从私有轮次观察到的最终文本不会回填。若原轮在引导前已经结束，操作可新开父级轮次。［`runtime/agents.mjs` · `followup, send`，`test/agents.test.mjs:180–243,265–273`］
 
-接管空闲的外部 Codex 线程时，生成插件代理 ID，保留原生线程 ID 和原生历史，`context_source` 是 `codex`。样例使用该线程已记录的一项原客户端动态工具。
+接管空闲的外部 Codex 线程时，生成插件代理 ID，保留原生线程 ID 和原生历史，`context_source` 是 `codex`。本次任务也有 `delegation_ref`。样例使用该线程已记录的一项原客户端动态工具。
 
 ```json
-{"id":"6409f3b8-1a03-4960-ba45-b76c2027260a","agent_id":"6409f3b8-1a03-4960-ba45-b76c2027260a","thread_id":"019c18ee-af36-738e-a420-610e953eabd1","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18eb-d4a0-7796-9cc6-d432012288cc","error":null,"turn_origin":"parent","context_source":"codex","user_paused":false,"user_control_status":null,"pending_requests":[],"client_tools_unavailable":{"status":"known","tools":["client.lookup"]},"limitations":["Original client dynamic tools are unavailable here. Continue in the original Codex client if those tools are needed."]}
+{"id":"6409f3b8-1a03-4960-ba45-b76c2027260a","agent_id":"6409f3b8-1a03-4960-ba45-b76c2027260a","thread_id":"019c18ee-af36-738e-a420-610e953eabd1","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18eb-d4a0-7796-9cc6-d432012288cc","error":null,"turn_origin":"parent","delegation_ref":"D1","final_report_pending":false,"context_source":"codex","user_paused":false,"user_control_status":null,"pending_requests":[],"client_tools_unavailable":{"status":"known","tools":["client.lookup"]},"limitations":["Original client dynamic tools are unavailable here. Continue in the original Codex client if those tools are needed."]}
 ```
 
 - 已核实确有动态工具时，固定提示意为“此处无法使用原客户端的动态工具。若需要这些工具，请在原 Codex 客户端继续。”工具名称来自原生会话元数据。
-- 已核实没有动态工具时，`client_tools_unavailable` 为 `{"status":"known","tools":[]}`，`limitations` 说明缺少主动汇报工具时可使用侧栏的最终回复转交选项。
+- 已核实原客户端专属工具列表为空时，`client_tools_unavailable` 为 `{"status":"known","tools":[]}`，省略 `limitations`。缺失的插件协调工具由线程级 MCP 提供。
 - 无法核实时，`client_tools_unavailable` 为 `{"status":"unknown","tools":[]}`，`limitations` 的原文是 `The original client’s dynamic tools could not be verified. If a needed tool is unavailable here, continue in the original Codex client.`，意为“未能核实原客户端的动态工具。如果此处缺少必要工具，请在原 Codex 客户端继续。”［`runtime/agents.mjs` · `followup`，`runtime/roles.mjs:53–74`］
 
 ### `list_agents`
@@ -316,6 +365,7 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
     "thread_id":"019c18e6-e7c0-7550-b2a7-54b131373b88","name":"export-review","cwd":"C:\\work\\example",
     "model":"gpt-6.2-sol","reasoning_effort":"high","status":"waiting","activity":"waiting for parent question",
     "turn_id":"019c18e9-c9c6-7be3-b00d-19bc627765c1","error":null,"turn_origin":"parent","context_source":"claude",
+    "delegation_ref":"D4","final_report_pending":false,
     "user_paused":false,"user_control_status":null,
     "pending_requests":[{"method":"item/tool/requestUserInput","threadId":"019c18e6-e7c0-7550-b2a7-54b131373b88","turnId":"019c18e9-c9c6-7be3-b00d-19bc627765c1","questions":[{"id":"platform","header":"Platform","question":"Which platform should I test?","options":[{"label":"Windows","description":"Check the Windows export."},{"label":"Linux","description":"Check the Linux export."}]}],"request_id":"481","reply_format":{"answers":{"platform":{"answers":["<text>"]}}}}]
   }]
@@ -328,7 +378,7 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
 
 ### `wait_agent`
 
-下面是一次正常等待收到的完整批次。正文是 Codex 的最终回答样例。
+下面是一次正常等待收到的完整批次。正文是 Codex 的最终回答样例。`notify_parent` 中的 `queue` 消息等 Claude 轮后自动交付，`steer` 消息可随等待结果返回。
 
 ```json
 {"events":[{"seq":17,"agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","name":"export-review","kind":"completed","result":"The Windows export passed."}],"delivery_id":"6f5b99ed-6dad-4e61-9a5a-c6c0f8cb5dcc","more":false}
@@ -398,7 +448,7 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
 
 ### 交付信封与宿主措辞
 
-同一代理在同一轮用 `notify_parent` 发出的原文若与最终回复完全相同，两者尚在同一待交付批次时只发最终回复。暂停发生后，此前尚未交付的问题或审批会撤下；暂停中的该轮新到的审批也不会叫 Claude 去回答。
+同一代理在同一轮用 `notify_parent` 发给当前会话的原文若与最终回复完全相同，两者尚在同一待交付批次时只发最终回复。暂停发生后，撤下该轮尚未交付的问题及审批。
 
 Claude 工作时，插件在主模型响应请求工具调用后，或该轮保留工具结果后，追加一条供模型读取的 user-role 注记。Claude 空闲时经宿主 `prompt.submit` 提交。自动领取前用 250 毫秒收集相邻事件，显式等待直接领取已有事件。两者共用交付记录，按 128 KiB 事件数组大小分批，超出预算的单条结果保持完整。等待信封为 `{events, delivery_id, more}`，自动通知正文为固定前缀、换行和 `{delivery_id, events}`。在本地模拟中，Windows 结果已排队，Linux 结果在 broker 开始观察约 25 毫秒后到达，两项结果进入同一条通知。
 
@@ -424,12 +474,12 @@ Claude 工作时，插件在主模型响应请求工具调用后，或该轮保�
 
 ### 事件和可选择的回复
 
-批次以 `seq` 标识一条事件。代理事件的 `agent_id` 标识代理，`name` 是用户或 Claude 指定的名字，未指定时为 `null`。`scope: "session"` 的暂停结果适用于整个会话，省略 `agent_id` 和 `name`。投影剥离顶层 `turn_id`、`turnId`、`thread_id`、`threadId`、`source_thread_id`、`item_id`、`itemId`，保留业务字段、其完整嵌套值、`request_id` 及 Codex 原文。关闭代理时清理该代理未交付的事件。［`runtime/agents.mjs` · `closeAgent, publish`，`runtime/delivery.mjs`，`hooks/delivery.js`］
+批次以 `seq` 标识一条事件。代理事件的 `agent_id` 标识代理，`name` 是用户或 Claude 指定的名字，未指定时为 `null`。`scope: "session"` 的暂停结果适用于整个会话，省略 `agent_id` 和 `name`。投影剥离顶层原生线程、轮次、条目等路由字段及内部投递标识，保留业务字段、其完整嵌套值、`request_id` 及 Codex 原文。关闭代理时清理该代理未交付的事件。［`runtime/agents.mjs` · `closeAgent, publish`，`runtime/delivery.mjs`，`hooks/delivery.js`］
 
 | `kind` | Claude 收到的正文字段与用途 |
 | --- | --- |
 | `completed` | 字段为 `seq`（整数）、`agent_id`（字符串）、`name`（字符串或 `null`）、`kind: "completed"` 和 `result`（字符串）。`result` 保留 Codex 最终回答，原生服务未提供可归类的回答时为空字符串。 |
-| `message` | 自由协调消息为 `message`，例如 `"The Windows fixture is ready."`。普通 Codex 代理用 `notify_parent` 发出这种通知，收到通知不表示代理正在等待。 |
+| `message` | 显式协调的正文在 `message`，例如 `"The Windows fixture is ready."`。Codex 发出 `notify_parent` 后可以继续处理任务。 |
 | `question` | 原生 `method: "item/tool/requestUserInput"`、`questions`、`request_id` 和插件生成的 `reply_format`。上面的 `platform` 示例为两项选择，选项标签和说明是 Codex 生成的内容。 |
 | `approval` | 记录执行、文件修改、权限申请或 MCP 询问所用的方法和业务参数，原生请求提供理由、命令、路径、`availableDecisions`、表单等字段；插件生成 `reply_format`。 |
 | `interrupted` | 已确认父级轮次中断，可带 `reason: "interrupt"` 或调和后发出的 `reason: "outcome_reconciled"`、`native_status`。常规后续中断事件只有公共标识和 `kind`。 |
@@ -452,7 +502,7 @@ Claude 工作时，插件在主模型响应请求工具调用后，或该轮保�
 
 接管线程以后，实际调用某个原客户端动态工具失败时，会首次为该工具发送 `kind: "message"`、`code: "client_tools_unavailable"`。以 `original_browser` 为例，原文为 `Original client dynamic tool original_browser is unavailable here. Continue the thread in its original Codex client if needed.`，意为“原客户端的动态工具 original_browser 在此处不可用。如有需要，请在原 Codex 客户端继续该会话。”工具名来自 Codex，缺失时用 `(unknown)`。［`runtime/agents.mjs` · `turnCompleted, serverRequest, replyFormat, validateAnswer`］
 
-普通运行过程、压缩阶段、侧栏直接消息及其私有轮次自动终态留在 Codex 一侧。私有轮次有意调用的 `notify_parent`、待答问题和审批仍可交付。如果用户向父级已有工作发送侧栏指导，原轮归属保留，原定父级结果仍可正常交付。［`runtime/event-routing.mjs:1–14`，`runtime/agents.mjs` · `send, serverRequest, publish`］
+普通运行过程、压缩阶段和侧栏输入正文留在 Codex 一侧。私有轮次可用 `notify_parent` 并指定历史委派来显式发送消息。勾选「最终回复」并成功发送后，该轮的自动最终回复也会转交 Claude。待答问题和审批按原请求交付。用户向父级已有工作发送侧栏指导时，该轮继续向原 Claude 会话交付。［`runtime/event-routing.mjs`，`runtime/agents.mjs` · `send, serverRequest, publish`］
 
 ### 用户暂停结果
 
