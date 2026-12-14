@@ -1296,6 +1296,60 @@ test('new activity at the bottom supersedes a pending automatic short-pane fill'
   assert.ok(hasMessage(h, 'message-3'), 'a late fill callback cannot freeze later revisions');
 });
 
+test('expanding the last turn after a large history reserves scrollable steps below the reader', async t => {
+  const history = longEntries().slice(0, 35).map((item, i) => ({ ...item, turn_id: 'prior-' + i }));
+  const steps = Array.from({ length: 260 }, (_, i) => ({
+    id: String(i).padStart(76, 's'), turn_id: 't', ...(i % 2
+      ? { type: 'mcpToolCall', data: { server: 'fastctx', tool: 'inspect_local_file' } }
+      : { type: 'commandExecution', data: { command: 'echo ' + i } }),
+  }));
+  const pages = [];
+  for (let i = 0; i < steps.length; i += 26) {
+    pages.push({ type: 'turnProcessPage', turn_id: 't', cursor: String(i), limit: 26, ids: steps.slice(i, i + 26).map(item => item.id) });
+    if (i === 26) pages.push({ type: 'userMessage', turn_id: 't', id: 'steer', turn_input: 'steer', data: { content: [{ type: 'text', text: 'extra context' }] } });
+  }
+  const read = locator => ({ entries: steps.slice(Number(locator.cursor), Number(locator.cursor) + locator.limit) });
+  const h = await setup({ bodyColumns: 72, vectorControls: true, nativeContentRows: 1200,
+    history: ({ process_page: main, process_neighbors: neighbors = [] }) => main
+      ? { ...read(main), neighbors: neighbors.map(read) }
+      : { entries: [...history, ...pages, { ...entry('final'), message: { phase: 'final_answer', is_final: true } }],
+          turns: [{ id: 't', status: 'completed', duration_ms: 6913182, history_start_loaded: true }], next_cursor: null },
+  }); t.after(h.close);
+  const report = async (name, rows) => {
+    const sensor = await waitFor(() => h.painted.find(node => node.props.key === 'codex_band_size_a_' + name));
+    await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key, data: { action: 'history-band-size', key: sensor.props.props.key, rows } }));
+  };
+  await report('above', 420);
+  await h.waitNavigation();
+  await h.nativeMove(-20);
+  await h.press('turn_process_a:t');
+  await h.waitNavigation();
+  const below = h.painted.find(node => node.props.key === 'codex_history_band_below_a');
+  const tools = nodes(below).filter(n => n.type === 'Button' && /^(group|item)_/.test(n.props.key));
+  assert.ok(tools.length >= 10, 'the expanded lower strip must hold a viewport of tools, got ' + tools.length);
+  assert.equal(h.painted.find(node => node.props.key === 'codex_history_band_above_a').props.height, 420);
+  await report('below', tools.length * 2);
+  await report('prefix', 1180 - tools.length * 2);
+  await h.nativeMove(14);
+  await waitFor(() => h.painted.some(n => n.props.key === 'codex_resident_core_a'));
+  assert.equal(navigations(h), 0, 'the next steps are available before reaching the composer');
+});
+
+test('a shortened process viewport automatically refills a clamped end without a reverse wheel', async t => {
+  let rows = 500;
+  const entries = Array.from({ length: 360 }, (_, i) => ({ ...entry(i), message: { phase: 'commentary' } }));
+  const h = await setup({ bodyColumns: 72, nativeContentRows: () => rows,
+    history: () => ({ entries, turns: [{ id: 't', status: 'completed', duration_ms: 6913182, history_start_loaded: true }], next_cursor: null }),
+  }); t.after(h.close);
+  await h.nativeMove(-50);
+  await h.press('turn_process_a:t');
+  await h.nativeMove(20);
+  rows = 370;
+  await h.nativeMove(0);
+  await waitFor(() => navigations(h) > 0 && !settling(h));
+  assert.equal(navigations(h), 1, 'one layout clamp should consume one edge request');
+});
+
 test('a measured long process advances and reverses through its lower strip without a masked window shift', async t => {
   const steps = Array.from({ length: 360 }, (_, i) => ({
     id: `s${i}`, turn_id: 't', type: 'agentMessage', data: { text: `step-${i}` }, message: { phase: 'commentary' },

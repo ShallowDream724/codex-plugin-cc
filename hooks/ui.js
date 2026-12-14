@@ -362,17 +362,22 @@ function refreshTimeline(page) {
   const old = drawnWindow(page), first = old.entries[0];
   page.timeline = conversationEntries(page.live, page);
   if (page.navigationTimeline) return;
-  const size = Math.min(RAW_WINDOW_LIMIT, Math.max(1, old.entries.length + Math.max(0, page.timeline.length - old.total)));
+  const indices = new Map(page.timeline.map((entry, index) => [entryKey(entry), index]));
   if (!page.followTail && first) {
     const key = entryKey(first), source = entryKey(first.fileView?.source ?? first);
-    let start = page.timeline.findIndex(entry => entryKey(entry) === key);
+    let start = indices.get(key) ?? -1;
     if (start < 0) start = page.timeline.findIndex(entry => entryKey(entry.fileView?.source ?? entry) === source);
     if (start >= 0) {
+      // Hydrating the next tool page may split one file change into several
+      // entries. Keep both ends of a measured window so those extra rows
+      // cannot invalidate its height or its reverse path.
+      const last = page.bandCore ? indices.get(entryKey(old.entries.at(-1))) : undefined;
+      const size = Math.min(RAW_WINDOW_LIMIT, last >= start ? last - start + 1 :
+        old.entries.length + Math.max(0, page.timeline.length - old.total));
       page.windowStart = start; page.windowEnd = start + size;
       page.windowSize = size;
     }
   }
-  const indices = new Map(page.timeline.map((entry, index) => [entryKey(entry), index]));
   page.renderedGroups = page.renderedGroups?.flatMap(group => indices.has(group.key) ? [{ ...group, start: indices.get(group.key), end: indices.get(group.key) + group.end - group.start }] : []);
   page.renderedWindow = null;
 }
@@ -2166,6 +2171,20 @@ export function registerUI(on) {
     }
     if (movement) page.obsoleteScroll = null;
     const pendingDirection = page?.navigationRequest?.direction ?? (gesture && !gesture.settled ? gesture.direction : 0);
+    // After a short process page replaces a much taller prefix, Desktop can
+    // clamp the viewport to the new end and report that as an upward wheel.
+    // No further downward displacement is possible until we refill this edge.
+    if (desktop && page.hasHistoryBands && page.openTurns?.size && !page.followTail && !page.tailRequest &&
+        !pendingDirection && direction < 0 && originOffset > paneEnd(e) + 2 &&
+        atPaneBottom(e.offset, e.contentRows, e.bodyRows, 'desktop') && !reachesTail(page, drawnWindow(page))) {
+      state.scroll.set(id, e.offset);
+      page.scrollGeometry = geometry;
+      page.historyApproach = 1; page.pendingLowerRead = page.scrollGeneration;
+      page.edgeGesture = null;
+      queueProcessHydration($, id, page);
+      void invalidate($);
+      return next(e);
+    }
     if (desktop && direction && direction === pendingDirection) retryNavigationPost($, page.navigationRequest);
     if (desktop && pendingDirection && direction === -pendingDirection && !movement) return next({ ...e, offset: viewportOffset });
     const anchorLayoutChanged = anchor && !samePaneGeometry(anchor, e);
@@ -2298,6 +2317,12 @@ export function registerUI(on) {
       const retryDistance = Math.max(1, blocked?.requiredDistance || 0, Math.min(e.bodyRows, Math.ceil(threshold / 3)));
       if (page.hasHistoryBands && direction < 0 && restoreBandOnApproach(page, e)) {
         void invalidate($); return next(e);
+      }
+      if (direction < 0 && page.upperBand?.forward && !page.bandTrail?.length && e.offset <= page.upperBand.rows + e.bodyRows) {
+        // Refill offscreen history before crossing the reserved prefix.
+        page.bandIntent = -1;
+        void invalidate($);
+        if (!atEdge) return next(e);
       }
       // Several pending pages can fit on one line each. Moving the whole
       // window past them would skip the steps the reader just expanded.
@@ -3369,6 +3394,11 @@ function renderPane($, e, next) {
     if (!useBands || !hasLater || !selectedGroups.length) page.lowerBand = null;
     if (useBands && selectedGroups.length && (hasEarlier || hasLater || upperSummary)) {
       const all = page.navigationTimeline ?? page.timeline;
+      // Reaching the final answer in the lower lane turns following back on.
+      // Keep the same allocation for that paint or we can evict the very
+      // answer that just became visible and manufacture another false end.
+      const inProcess = (!page.followTail || page.followedBandWindow?.timeline === all) && !page.adding && hasLater &&
+        (page.openTurns?.has(all[plan.end]?.turn_id) || page.openTurns?.has(all[plan.end - 1]?.turn_id));
       let cost = sumCost(), remaining = RAW_WINDOW_LIMIT - entries.length;
       const band = direction => {
         const upper = direction < 0;
@@ -3383,7 +3413,7 @@ function renderPane($, e, next) {
         const boundary = direction < 0 ? plan.start : plan.end;
         // Limit both construction and mounted entries. Partition neighbouring
         // tool calls exactly as in the ordinary timeline.
-        const count = Math.min(remaining, pinned ? heldUpper.count - 1 : 48);
+        const count = Math.min(remaining, pinned ? heldUpper.count - 1 : !upper && inProcess ? Math.max(48, Math.min(120, 2 * bodyRows)) : 48);
         let index = direction < 0 ? Math.max(0, boundary - count) : boundary;
         if (pinned) {
           const first = all.findIndex(entry => entryKey(entry) === heldUpper.first);
@@ -3401,8 +3431,19 @@ function renderPane($, e, next) {
         // A live append can introduce a lower lane while the older lane itself
         // is under the reader. Keep its resident rows until the reader leaves.
         const readingUpper = upper && !page.followTail && frame.groups?.length && state.scroll.get(id) < frame.rows;
-        const shared = upper && hasLater && !holdingDisclosure && !readingUpper ? historyCoreLimit(cost, paneLimit) : paneLimit;
-        const result = historyBand({ records, render: renderGroup, cost, limit: shared, remaining, direction });
+        // A long prefix of completed answers can consume virtually all the
+        // remaining budget on disclosure. Keep its measured space, but spend
+        // the offscreen share on the newly opened steps below the viewport.
+        const forward = upper && inProcess && !pinned && !readingUpper && !page.bandExposure &&
+          (frame.rows == null || bandCore?.align === 'start' && page.bandTrail?.length ||
+            (state.scroll.get(id) ?? 0) > frame.rows + (frame.forward ? 1 : 2) * bodyRows);
+        frame.forward = !!forward;
+        const shared = forward ? historyCoreLimit(cost, paneLimit, 0.15) :
+          upper && hasLater && !holdingDisclosure && !readingUpper ? historyCoreLimit(cost, paneLimit) : paneLimit;
+        let result = historyBand({ records, render: renderGroup, cost, limit: shared, remaining, direction });
+        if (forward && !result.groups.length && records.length) {
+          result = historyBand({ records: records.slice(0, 1), render: renderGroup, cost, limit: paneLimit, remaining, direction });
+        }
         cost = result.cost; remaining = result.remaining;
         const mounted = pinned ? [...result.groups, upperSummary] : result.groups;
         frame.entries = mounted.flatMap(group => group.group.items); frame.timeline = all;

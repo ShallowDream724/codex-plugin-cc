@@ -19,10 +19,10 @@ export function historyBand({ records, render, cost, limit, remaining, direction
   return { groups: direction < 0 ? selected.reverse() : selected, cost, remaining };
 }
 
-export function historyCoreLimit(shell, limit) {
+export function historyCoreLimit(shell, limit, share = 0.65) {
   const result = { ...limit };
   for (const key of ['chars', 'wireChars', 'nodes']) {
-    result[key] = shell[key] + Math.floor((limit[key] - shell[key]) * 0.65);
+    result[key] = shell[key] + Math.floor((limit[key] - shell[key]) * share);
   }
   return result;
 }
