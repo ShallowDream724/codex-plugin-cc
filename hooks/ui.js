@@ -777,6 +777,7 @@ function holdDisclosureWindow(page, key) {
 const historyKey = (id, page) => `codex_history_${id}_${page.layoutRevision ?? 0}`;
 const tailKey = (id, token) => `codex_tail_${id}_${token || 0}`;
 let navigationSequence = 0;
+let timelineKeySequence = 0;
 let geometryPulse = false;
 async function refreshPaneGeometry($, page) {
   if (page.surface !== 'desktop') return;
@@ -930,25 +931,36 @@ function nearProcessEnd(page, extent) {
     !page.disclosurePlacement?.running && (!page.edgeGesture || page.edgeGesture.settled) &&
     atPaneBottom(extent.offset, extent.rows, extent.bodyRows, 'desktop');
 }
+const lowerCheckRetries = 2;
 function retryLowerCheck($, page) {
   // A remount can lose the Client post at the one position where the reader
   // cannot generate more movement. Reuse the existing poll, at most twice.
   const extent = page.lowerExtent;
   if (!extent?.request || extent.request !== page.boundary?.token || extent.request === page.lastEdgeRequest ||
-      extent.scroll !== page.scrollGeneration || extent.retry >= 2 || page.navigating || page.navigationRequest ||
+      extent.scroll !== page.scrollGeneration || extent.retry >= lowerCheckRetries || page.navigating || page.navigationRequest ||
       page.tailRequest || page.followTail || state.imagePreview) return;
   extent.retry++;
   extent.request = null;
   void invalidate($);
 }
 async function confirmLowerEdge($, id, page) {
-  const generation = state.generation, scroll = page.scrollGeneration;
+  const generation = state.generation, scroll = page.scrollGeneration, extent = page.lowerExtent;
   const current = () => currentProcessPane(id, page) && state.generation === generation && page.scrollGeneration === scroll &&
     !page.followTail && !page.tailRequest && !page.navigationRequest && !page.navigating && !page.bandExposure;
   if (!current()) return false;
   await refreshPaneGeometry($, page).catch(() => {});
   const position = await readViewport($, current);
-  if (!current() || !position || reachesTail(page, drawnWindow(page))) return false;
+  if (!current() || reachesTail(page, drawnWindow(page))) return false;
+  if (!position) {
+    // The edge post was consumed but Desktop did not supply a viewport.
+    // Ask again on a fresh paint, sharing the lost-post retry allowance.
+    if (extent && extent === page.lowerExtent && extent.scroll === scroll && extent.retry < lowerCheckRetries) {
+      extent.retry++;
+      page.historyApproach = 1; page.pendingLowerRead = scroll;
+      await invalidate($);
+    }
+    return false;
+  }
   const { offset, contentRows, bodyRows } = position;
   if (awaitingProcessLayout(page, drawnWindow(page))) {
     page.historyApproach = 1; page.pendingLowerRead = scroll;
@@ -2897,6 +2909,17 @@ function renderPane($, e, next) {
       // label from the first frame so copy cannot change the transcript window.
       return budget.reserveChars(hint(`${key}_hint`, control, name, tooltipWidth, alignTooltipRight ? width - tooltipWidth : 0, !!status), 3 * labelPadding, 3 * labelPadding + copyIconSize - source.length);
     };
+    // A single tool row repeats its agent/turn/item identity in its wrapper,
+    // label, icon and hit targets. Intern long native keys across adjacent
+    // paints only. Never recycle an alias for a different action. The data,
+    // fold state and reading anchors continue to use the original IDs.
+    const previousKeys = control.timelineKeys, timelineKeys = control.timelineKeys = new Map();
+    const timelineKey = key => {
+      if (key.length <= 64) return key;
+      const alias = timelineKeys.get(key) ?? previousKeys?.get(key) ?? `~${(++timelineKeySequence).toString(36)}`;
+      timelineKeys.set(key, alias);
+      return alias;
+    };
     const disclosure = (key, label, onPress, entry, integration = false, expanded) => {
       const activate = entry && entry.type !== 'turnSummary' ? (...args) => {
         if (e.surface === 'desktop') {
@@ -3035,7 +3058,7 @@ function renderPane($, e, next) {
         if (feedback) { notice = feedback; children.push(feedback); }
       };
       const groupBox = (children) => {
-        const key = entryKey(first), props = { key: `activity_group_${id}:${key}`, flexDirection: 'column', rowGap, minWidth: 0 };
+        const key = entryKey(first), props = { key: `activity_group_${timelineKey(`${id}:${key}`)}`, flexDirection: 'column', rowGap, minWidth: 0 };
         const groupTree = Box({ ...props, children });
         // Leave room for both neighbours. A single nearly-full tree otherwise
         // rejects every prepend/append and traps navigation on the same item.
@@ -3064,7 +3087,7 @@ function renderPane($, e, next) {
       }
       if (group.items.length > 1 || group.integration) {
         const groupLabel = group.integration ? `已使用 ${safe(group.integration)} 集成` : group.type === 'webSearch' ? '搜索' : safe(description(first)).slice(0, 120);
-        groupRows.push(disclosure(`group_${groupKey}`, `${groupLabel}${!group.integration ? ` (${group.items.length})` : ''}`, () => { toggle(groupKey); return invalidate($); }, first, Boolean(group.integration), !folded));
+        groupRows.push(disclosure(`group_${timelineKey(groupKey)}`, `${groupLabel}${!group.integration ? ` (${group.items.length})` : ''}`, () => { toggle(groupKey); return invalidate($); }, first, Boolean(group.integration), !folded));
         if (folded) return groupBox(groupRows);
       }
       const itemRows = [];
@@ -3132,7 +3155,7 @@ function renderPane($, e, next) {
             const open = state.folds.has(fileKey);
             const deferred = original.deferred || original.file_preview?.complete === false;
             const summary = file.summary ?? fileChangeSummary(deferred ? { ...file.change, diff: undefined, content: undefined, unified_diff: undefined } : file.change);
-            itemRows.push(disclosure(`file_${fileKey}`, changeLabel(summary), async () => {
+            itemRows.push(disclosure(`file_${timelineKey(fileKey)}`, changeLabel(summary), async () => {
               if (!page.followTail) holdWindow(page);
               toggle(fileKey);
               if (open) page.detailRequests.delete(detailKey(original, file.path));
@@ -3169,7 +3192,7 @@ function renderPane($, e, next) {
         if (entry.communication && typeof entry.communication.text === 'string') {
           const view = 'communication', cacheKey = detailKey(entry, undefined, view);
           const bodyKey = `${key}:body`, bodyOpen = state.folds.has(bodyKey);
-          itemRows.push(disclosure(`item_${key}`, safe(description(entry)).slice(0, 120), async () => {
+          itemRows.push(disclosure(`item_${timelineKey(key)}`, safe(description(entry)).slice(0, 120), async () => {
             toggle(key);
             if (expanded) { page.detailRequests.delete(cacheKey); state.folds.delete(bodyKey); }
             await invalidate($);
@@ -3201,7 +3224,7 @@ function renderPane($, e, next) {
           itemRows.push(Box({ key: `tool_entry_${key}`, flexDirection: 'column', rowGap: e.surface === 'desktop' ? 0.5 : 'sm', children: itemRows.splice(toolStart) }));
           continue;
         }
-        itemRows.push(disclosure(`item_${key}`, safe(description(entry)).slice(0, 120), async () => {
+        itemRows.push(disclosure(`item_${timelineKey(key)}`, safe(description(entry)).slice(0, 120), async () => {
           toggle(key); if (expanded) { page.detailRequests.delete(detailKey(entry)); page.detailRequests.delete(detailKey(entry, undefined, 'media')); }
           if (!expanded && (entry.media?.has_images || entry.media?.omitted || (entry.deferred && ['mcpToolCall', 'dynamicToolCall', 'functionCallOutput'].includes(entry.type))) && !detailFor(page, entry, undefined, 'media')) loadMedia($, id, entry, key);
           if (!expanded && entry.deferred && outputTypes.has(entry.type) && !detailFor(page, entry)) return detail($, id, entry, 0, key, undefined, true);
@@ -3459,7 +3482,11 @@ function renderPane($, e, next) {
       chars: measuredShell.chars + (historyBusy ? 0 : spinnerCost.chars) + copyNoticeAllowance.chars,
       wireChars: measuredShell.wireChars + (historyBusy ? 0 : spinnerCost.wireChars) + copyNoticeAllowance.wireChars };
     const paneLimit = RENDER_LIMIT;
-    const coreLimit = useBands ? historyCoreLimit(shellCost, paneLimit) : paneLimit;
+    // A disclosure retains the prefix of the core verbatim. Put more of
+    // the earlier answers in the measured upper lane *before* opening it,
+    // so they can yield their budget without moving the clicked heading.
+    const foldedTail = page.followTail && !page.followedBandWindow && entries.some(entry => entry.type === 'turnSummary' && entry.firstPage);
+    const coreLimit = useBands ? historyCoreLimit(shellCost, paneLimit, foldedTail ? 0.4 : undefined) : paneLimit;
     const heldUpper = useBands && !page.adding && page.disclosurePrefix?.key === groups[0]?.key ? page.disclosurePrefix?.upper : null;
     if (heldUpper?.cost) {
       for (const field of ['chars', 'wireChars', 'nodes']) coreLimit[field] = Math.min(coreLimit[field], paneLimit[field] - heldUpper.cost[field]);
@@ -3596,17 +3623,29 @@ function renderPane($, e, next) {
         const boundary = direction < 0 ? plan.start : plan.end;
         // Limit both construction and mounted entries. Partition neighbouring
         // tool calls exactly as in the ordinary timeline.
-        const count = Math.min(remaining, pinned ? heldUpper.count - 1 : !upper && inProcess ? Math.max(48, Math.min(120, 2 * bodyRows)) : 48);
+        const processBelow = !upper && inProcess;
+        const groupLimit = processBelow ? Math.max(48, Math.min(120, 2 * bodyRows)) : 48;
+        const count = Math.min(remaining, pinned ? heldUpper.count - 1 : processBelow ? Math.floor(coreEntries / 2) : 48);
         let index = direction < 0 ? Math.max(0, boundary - count) : boundary;
         if (pinned) {
           const first = all.findIndex(entry => entryKey(entry) === heldUpper.first);
           if (first >= index && first <= boundary) index = first;
         }
         const end = direction < 0 ? boundary : Math.min(all.length, boundary + count);
-        const records = groupEntries(all.slice(index, end)).map(group => {
+        // Several dozen adjacent calls can collapse into one visible row.
+        // Count those rows, keeping a promoted strip within the core's raw
+        // group bound. Unresolved pages still consume their full allowance.
+        let slots = groupLimit;
+        const records = [];
+        for (let group of groupEntries(all.slice(index, end))) {
+          if (processBelow) {
+            if (slots <= 0) break;
+            if (group.type === 'turnProcessPending' && group.items.length > slots) group = { ...group, items: group.items.slice(0, slots) };
+            slots -= group.type === 'turnProcessPending' ? group.items.length : 1;
+          }
           const start = index; index += group.items.length;
-          return { start, end: index, key: entryKey(group.items[0]), group };
-        });
+          records.push({ start, end: index, key: entryKey(group.items[0]), group });
+        }
         if (direction < 0) records.reverse();
         // Opening a disclosure often introduces a lower neighbour. Keep the
         // existing upper lane's budget while its visible prefix is held.

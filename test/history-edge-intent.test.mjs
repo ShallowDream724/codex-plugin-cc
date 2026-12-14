@@ -1433,6 +1433,53 @@ test('expanding the last turn after a large history reserves scrollable steps be
   assert.equal(navigations(h), 0, 'the next steps are available before reaching the composer');
 });
 
+test('long native ids and earlier answers leave room for a grouped six-page process through its final reply', async t => {
+  const turn_id = '00000000-0000-4000-8000-010000000000';
+  const previous = Array.from({ length: 35 }, (_, i) => ({
+    ...entry(i), id: String(i).padStart(90, 'p'), turn_id: String(i).padStart(36, 't'),
+    data: { text: 'prior-' + i + 'x'.repeat(1800) }, message: { is_final: true },
+  }));
+  const steps = Array.from({ length: 142 }, (_, i) => ({
+    id: String(i).padStart(90, 's'), turn_id, ...(i % 5 < 3
+      ? { type: 'mcpToolCall', data: { server: 'fastctx', tool: 'inspect_local_file' } }
+      : i % 5 === 3 ? { type: 'fileChange', data: { changes: [{ path: 'src/change-' + i + '.js', kind: 'update', diff: '+line' }] } }
+      : { type: 'agentMessage', data: { text: 'progress-' + i }, message: { phase: 'commentary' } }),
+  }));
+  let start = 0;
+  const pages = [6, 26, 31, 28, 29, 22].map(limit => {
+    const cursor = String(start), ids = steps.slice(start, start += limit).map(item => item.id);
+    return { type: 'turnProcessPage', turn_id, cursor, limit, ids };
+  });
+  const read = ref => ({ entries: steps.slice(Number(ref.cursor), Number(ref.cursor) + ref.limit) });
+  const h = await setup({ bodyColumns: 88, vectorControls: true, nativeContentRows: 1100,
+    history: ({ process_page: main, process_neighbors = [] }) => main
+      ? { ...read(main), neighbors: process_neighbors.map(read) }
+      : { entries: [...previous, ...pages, { ...entry('final'), turn_id, message: { is_final: true, phase: 'final_answer' } }],
+          turns: [{ id: turn_id, status: 'completed', history_start_loaded: true }], next_cursor: null },
+  }); t.after(h.close);
+  const above = h.painted.find(n => n.props.key === 'codex_band_size_a_above');
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: above.props.key,
+    data: { action: 'history-band-size', key: above.props.props.key, rows: 520 } }));
+  await h.waitNavigation();
+  await h.press('turn_process_a:' + turn_id);
+  await waitFor(() => messages(h).includes('progress-4'));
+  await h.waitNavigation();
+  assert.deepEqual(messages(h).filter(text => text.startsWith('progress-')),
+    steps.filter(step => step.type === 'agentMessage').map(step => step.data.text));
+  assert.ok(hasMessage(h, 'message-final'));
+  assert.ok(!h.painted.some(n => n.props.key === 'codex_history_end_a'));
+  assert.equal(navigations(h), 0);
+  const keys = () => h.painted.filter(n => n.type === 'Button' && /^(group|file)_/.test(n.props.key)).map(n => n.props.key);
+  const before = keys();
+  assert.ok(before.length > 50);
+  assert.equal(new Set(before).size, before.length);
+  await h.draw({ offset: h.offset });
+  assert.deepEqual(keys(), before);
+  await h.press(before.find(key => key.startsWith('group_')));
+  await waitFor(() => h.painted.some(n => n.props.key?.startsWith('integration_')));
+  assert.equal(h.painted.filter(n => n.props.key?.startsWith('integration_line_')).length, 1);
+});
+
 test('a shortened process viewport automatically refills a clamped end without a reverse wheel', async t => {
   let rows = 500;
   const entries = Array.from({ length: 360 }, (_, i) => ({ ...entry(i), message: { phase: 'commentary' } }));
@@ -1502,6 +1549,31 @@ for (const reverse of [false, true]) test('a lost signal at a virtual bottom ' +
   await h.waitNavigation();
   assert.equal(navigations(h), reverse ? 0 : 1);
   if (reverse) assert.equal(h.offset, origin);
+});
+
+for (const outcome of ['recovers', 'reverses', 'stays unavailable']) test('a missing viewport read at the lower edge ' + outcome, async t => {
+  const entries = Array.from({ length: 360 }, (_, i) => ({ ...entry(i), message: { phase: 'commentary' } }));
+  const h = await setup({ bodyColumns: 72, nativeContentRows: 500,
+    history: () => ({ entries, turns: [{ id: 't', status: 'completed', history_start_loaded: true }], next_cursor: null }),
+  }); t.after(h.close);
+  await h.nativeMove(-50);
+  await h.press('turn_process_a:t');
+  const scroll = h.$.ui.scroll;
+  let misses = 0;
+  h.$.ui.scroll = async args => {
+    if (args.to === 'end' && (!misses || outcome === 'stays unavailable')) {
+      misses++;
+      if (outcome === 'reverses') await h.nativeMove(-20);
+      throw Error('viewport not ready');
+    }
+    return scroll(args);
+  };
+  await h.nativeMove(50);
+  await waitFor(() => misses);
+  await h.waitNavigation();
+  assert.equal(navigations(h), outcome === 'recovers' ? 1 : 0);
+  assert.equal(misses, outcome === 'stays unavailable' ? 3 : 1);
+  if (outcome === 'reverses') assert.equal(h.offset, 470);
 });
 
 test('a measured long process advances and reverses through its lower strip without a masked window shift', async t => {
