@@ -828,7 +828,7 @@ function cancelNavigation(page, keepBandCore = false) {
   page.layoutFloor = null; page.measureAnchor = null; page.historyPositionedAt = null;
   page.scroller?.cancel(); page.scroller = null; page.edgeGesture = null; page.readingAnchor = null;
   page.historyApproach = 0; page.boundary = null; page.disclosurePlacement = null;
-  page.pendingLowerRead = null;
+  page.pendingLowerRead = null; page.lowerExtent = null;
 }
 function resetTailWindow(page) {
   cancelNavigation(page);
@@ -922,6 +922,24 @@ async function readViewport($, current) {
   } };
   await scrollPane($, { to: 'end' }, current, probe).catch(() => {});
   if (current()) return position;
+}
+// Desktop only supplies contentRows on scroll. A reflow can put the footer
+// under a stationary viewport, after which there is no more wheel displacement.
+function nearProcessEnd(page, extent) {
+  return extent?.rows > 0 && page.historyApproach !== -1 && !page.followTail &&
+    !page.disclosurePlacement?.running && (!page.edgeGesture || page.edgeGesture.settled) &&
+    atPaneBottom(extent.offset, extent.rows, extent.bodyRows, 'desktop');
+}
+function retryLowerCheck($, page) {
+  // A remount can lose the Client post at the one position where the reader
+  // cannot generate more movement. Reuse the existing poll, at most twice.
+  const extent = page.lowerExtent;
+  if (!extent?.request || extent.request !== page.boundary?.token || extent.request === page.lastEdgeRequest ||
+      extent.scroll !== page.scrollGeneration || extent.retry >= 2 || page.navigating || page.navigationRequest ||
+      page.tailRequest || page.followTail || state.imagePreview) return;
+  extent.retry++;
+  extent.request = null;
+  void invalidate($);
 }
 async function confirmLowerEdge($, id, page) {
   const generation = state.generation, scroll = page.scrollGeneration;
@@ -1847,6 +1865,7 @@ async function chooseAttachments($, id, source = 'file') {
       if (state.opened && state.selected === id && state.generation === gen) {
         void readHistoryGap($, id, page, gen);
         hydrateVisibleProcess($, id, page);
+        retryLowerCheck($, page);
       }
     } catch (error) {
       if (state.opened && state.selected === id && state.generation === gen) {
@@ -2472,6 +2491,13 @@ export function registerUI(on) {
       if (page.hasHistoryBands && later && promoteLowerBand(page, e)) {
         void invalidate($); return next(e);
       }
+      if (later && atBottom && page.lowerExtent) {
+        // A wheel from the old placeholder can arrive after hydration. Give
+        // the new lower strip a chance to report its size before swapping.
+        page.pendingLowerRead = page.scrollGeneration;
+        void invalidate($);
+        return next(e);
+      }
       const spare = page.upperBand?.naturalRows ? page.upperBand.rows - page.upperBand.naturalRows : 0;
       const approachingGap = direction < 0 && spare > 0 && e.offset <= spare + 2 * e.bodyRows;
       if (page.hasHistoryBands && (earlier || approachingGap) && promoteUpperBand(page, e)) {
@@ -2586,6 +2612,13 @@ export function registerUI(on) {
     }
     if (e.data?.action === 'history-band-size') {
       const page = pageFor(state.selected);
+      if (e.element === `codex_band_size_${state.selected}_extent`) {
+        const extent = page.lowerExtent;
+        if (!extent || extent.token !== e.data.key || !Number.isSafeInteger(e.data.rows) || e.data.rows <= 0 || extent.rows === e.data.rows) return {};
+        extent.rows = e.data.rows;
+        if (nearProcessEnd(page, extent)) await invalidate($);
+        return {};
+      }
       if (e.element === `codex_band_size_${state.selected}_footer`) {
         const footer = page.processFooter;
         if (footer && footer.token === e.data.key && Number.isSafeInteger(e.data.rows) && e.data.rows > 0) footer.rows = e.data.rows;
@@ -2645,6 +2678,7 @@ export function registerUI(on) {
       const id = state.selected, page = pageFor(id), generation = state.generation;
       const boundary = page.boundary?.token === e.data.token ? page.boundary : null;
       if (!e.data.token || (e.data.token !== page.edgeKey && !boundary) || page.lastEdgeRequest === e.data.token || page.navigating || page.navigationRequest || page.tailRequest || state.imagePreview) return {};
+      if (page.lowerExtent?.request === e.data.token && (!boundary || page.lowerExtent.scroll !== page.scrollGeneration)) return {};
       page.lastEdgeRequest = e.data.token;
       const direction = e.data.direction === 1 ? 1 : -1;
       if (boundary) {
@@ -3343,6 +3377,10 @@ function renderPane($, e, next) {
       // Keep the message port in the viewport: desktop surfaces may suspend
       // off-screen Client regions. Its empty node never handles pointer input.
       const offset = Math.max(0, Number.isFinite(scroll?.offset) ? scroll.offset : state.scroll.get(id) || 0);
+      const extent = !reserving && page.lowerExtent;
+      if (extent) extent.offset = offset;
+      const endSensor = measureProcess && hasLater && (reserving || extent)
+        ? [laneSensor('extent', reserving ? Number.MAX_SAFE_INTEGER : extent.token)] : [];
       const contentRows = scroll?.contentRows ?? page.scrollGeometry?.contentRows;
       const short = Number.isFinite(contentRows) && atPaneBottom(0, contentRows, bodyRows, e.surface);
       const canRequest = !page.navigating && !page.navigationRequest && !page.tailRequest && !page.historyLoading && !page.historyError && !state.restoringPreview && !page.waitingBand && !page.bandExposure;
@@ -3355,10 +3393,17 @@ function renderPane($, e, next) {
         if (page.historyApproach === 1 && hasLater && (page.pendingLowerRead === page.scrollGeneration ||
             atPaneBottom(offset, contentRows, bodyRows, 'desktop'))) boundaryDirection = 1;
       }
+      // Use the measured end only to request a fresh native viewport check.
+      // A late size report cannot scroll the pane or force it to follow.
+      if (hasLater && nearProcessEnd(page, extent)) boundaryDirection = 1;
       const requestedDirection = boundaryDirection || (short && (fillDirection < 0 ? hasEarlier : hasLater) ? fillDirection : 0);
       const edgeDirection = !canRequest || requestedDirection > 0 && useBands && awaitingProcessLayout(page, view) ? 0 : requestedDirection;
-      const edgeToken = !reserving && edgeDirection ? JSON.stringify([state.generation, id, page.scrollGeneration, edgeDirection, view.start, entries.length, view.total, page.historyPage ?? 0]) : '';
+      if (extent && extent.scroll !== page.scrollGeneration) {
+        extent.scroll = page.scrollGeneration; extent.retry = 0;
+      }
+      const edgeToken = !reserving && edgeDirection ? JSON.stringify([state.generation, id, page.scrollGeneration, edgeDirection, view.start, entries.length, view.total, page.historyPage ?? 0, extent?.rows, extent?.retry]) : '';
       if (!reserving) {
+        if (extent) extent.request = boundaryDirection === 1 ? edgeToken : null;
         if (boundaryDirection && edgeDirection) page.boundary = { token: edgeToken, offset };
         page.edgeKey = edgeToken;
       }
@@ -3368,7 +3413,7 @@ function renderPane($, e, next) {
           typeof Svg === 'function' ? Svg({ key: `codex_history_settling_spinner_${id}`, source: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="#888" stroke-opacity=".25" stroke-width="1.5"/><path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="#888" stroke-width="1.5"><animateTransform attributeName="transform" type="rotate" from="0 8 8" to="360 8 8" dur=".8s" repeatCount="indefinite"/></path></svg>', alt: settlingLabel, width: 18, height: 18, isInteractive: true }) : caption(`codex_history_settling_label_${id}`, settlingLabel),
         ] }),
       ] })] : [];
-      const frame = Box({ key: 'codex_conversation', position: 'relative', overflow: 'hidden', flexDirection: 'column', gap: 'lg', ...(e.surface === 'desktop' ? { backgroundColor: 'composerSidebarBackground' } : {}), ...(fillPane ? { minHeight: Math.max(bodyRows, transferHeight, page.layoutFloor || 0, page.disclosurePlacement?.minHeight ?? 0) } : {}), children: [...sync, tailMarker, headerNode, ...content, ...(hasLater ? [historyEnd] : []), composerNode, ...loadingLayer, ...(fillPane ? [overlay(scroll)] : page.awayFromBottom || hasLater ? [jumpNode] : [])] });
+      const frame = Box({ key: 'codex_conversation', position: 'relative', overflow: 'hidden', flexDirection: 'column', gap: 'lg', ...(e.surface === 'desktop' ? { backgroundColor: 'composerSidebarBackground' } : {}), ...(fillPane ? { minHeight: Math.max(bodyRows, transferHeight, page.layoutFloor || 0, page.disclosurePlacement?.minHeight ?? 0) } : {}), children: [...sync, ...endSensor, tailMarker, headerNode, ...content, ...(hasLater ? [historyEnd] : []), composerNode, ...loadingLayer, ...(fillPane ? [overlay(scroll)] : page.awayFromBottom || hasLater ? [jumpNode] : [])] });
       return frame;
     };
     // Preserve the partitions already on screen. Joining newly prepended tool
@@ -3677,6 +3722,13 @@ function renderPane($, e, next) {
         contentTimeline = lower ? Box({ flexDirection: 'column', minWidth: 0, rowGap: 1, children: [core, lower] }) : core;
       }
     }
+    if (measureProcess && hasLater) {
+      const frontier = page.lowerBand?.frontier ?? selectedGroups.at(-1)?.key;
+      if (!page.lowerExtent || page.lowerExtent.frontier !== frontier || page.lowerExtent.bodyRows !== bodyRows ||
+          page.lowerExtent.columns !== e.props.bodyColumns) {
+        page.lowerExtent = { token: ++navigationSequence, frontier, bodyRows, columns: e.props.bodyColumns };
+      }
+    } else page.lowerExtent = null;
     let tree;
     if (exposure) {
       // Keep the old source pixels at their original scroll coordinate while

@@ -1448,6 +1448,62 @@ test('a shortened process viewport automatically refills a clamped end without a
   assert.equal(navigations(h), 1, 'one layout clamp should consume one edge request');
 });
 
+test('an expanded process refills after its painted end reaches the reader without another scroll event', async t => {
+  let rows = 500;
+  const entries = Array.from({ length: 360 }, (_, i) => ({ ...entry(i), message: { phase: 'commentary' } }));
+  const h = await setup({ bodyColumns: 72, nativeContentRows: () => rows,
+    history: () => ({ entries, turns: [{ id: 't', status: 'completed', history_start_loaded: true }], next_cursor: null }),
+  }); t.after(h.close);
+  await h.nativeMove(-50);
+  await h.press('turn_process_a:t');
+  await h.nativeMove(20);
+  const oldLast = messages(h).at(-1), offset = h.offset;
+  const report = async (name, rows) => {
+    const sensor = h.painted.find(n => n.props.key === 'codex_band_size_a_' + name);
+    if (!sensor) return;
+    await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+      data: { action: 'history-band-size', key: sensor.props.props.key, rows } }));
+  };
+  await report('below', 36);
+  await report('prefix', offset - 32);
+  await h.waitNavigation();
+  // Desktop reports offset and bodyRows in render, but contentRows only in
+  // scroll. A reflow can exhaust the remaining space without changing offset.
+  rows = offset + 10;
+  await h.draw({ offset, bodyRows: 10 });
+  const writes = h.samples.filter(s => !s.deny).length;
+  await report('extent', rows);
+  await h.waitNavigation();
+  assert.notEqual(messages(h).at(-1), oldLast);
+  assert.ok(messages(h).includes(oldLast));
+  assert.equal(h.offset, offset);
+  assert.equal(h.samples.filter(s => !s.deny).length, writes);
+});
+
+for (const reverse of [false, true]) test('a lost signal at a virtual bottom ' + (reverse ? 'expires on reverse motion' : 'recovers without another wheel'), async t => {
+  let dropped;
+  const entries = Array.from({ length: 360 }, (_, i) => ({ ...entry(i), message: { phase: 'commentary' } }));
+  const h = await setup({ bodyColumns: 72, nativeContentRows: 500,
+    acceptSurfacePost: data => {
+      if (!dropped && data.action === 'edge' && data.direction === 1) { dropped = data; return false; }
+      return true;
+    },
+    history: () => ({ entries, turns: [{ id: 't', status: 'completed', history_start_loaded: true }], next_cursor: null }),
+  }); t.after(h.close);
+  await h.nativeMove(-50);
+  await h.press('turn_process_a:t');
+  await h.nativeMove(50);
+  await waitFor(() => dropped);
+  if (reverse) await h.nativeMove(-10);
+  const origin = h.offset;
+  await h.tick();
+  await h.waitNavigation();
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_navigation_sync_a', data: dropped }));
+  await h.waitNavigation();
+  assert.equal(navigations(h), reverse ? 0 : 1);
+  if (reverse) assert.equal(h.offset, origin);
+});
+
 test('a measured long process advances and reverses through its lower strip without a masked window shift', async t => {
   const steps = Array.from({ length: 360 }, (_, i) => ({
     id: `s${i}`, turn_id: 't', type: 'agentMessage', data: { text: `step-${i}` }, message: { phase: 'commentary' },
