@@ -8,6 +8,7 @@ import path from 'node:path';
 import { AgentController } from '../runtime/agents.mjs';
 import { prepareAttachments } from '../runtime/attachments.mjs';
 import { ActivityStore } from '../runtime/activity.mjs';
+import { parentReportPending } from '../runtime/parent-notification.mjs';
 import { DelegationStore } from '../runtime/delegations.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -423,6 +424,7 @@ test('private turns retain explicit notify_parent and blocking collaboration req
 
 test('selecting parent reporting shares only the marked private turn’s final answer', async t => {
   const { client, controller, spawn } = await setup(t); const agent = await spawn();
+  assert.ok(!Object.hasOwn(agent, 'final_report_pending'));
   const activity = ActivityStore.attach(client, controller); t.after(() => activity.close());
   client.complete();
   await controller.ackEvents(controller.nextSeq - 1);
@@ -433,6 +435,7 @@ test('selecting parent reporting shares only the marked private turn’s final a
   assert.equal(report.final_report_pending, true);
   assert.equal(activity.list().agents[0].turn_id, report.turn_id);
   assert.equal(activity.list().agents[0].final_report_pending, true);
+  assert.ok(!Object.hasOwn((await controller.dispatch('list_agents')).agents[0], 'final_report_pending'));
   client.ask('coordination', 'item/tool/call', { threadId: agent.thread_id, turnId: report.turn_id, tool: 'notify_parent', arguments: { message: 'Explicit coordination' } });
   client.note('item/completed', { threadId: agent.thread_id, turnId: report.turn_id, item: { type: 'agentMessage', phase: 'commentary', text: 'Private commentary' } });
   client.note('item/completed', { threadId: agent.thread_id, turnId: report.turn_id, item: { type: 'agentMessage', phase: 'final_answer', delivery: null, text: 'Final report' } });
@@ -480,10 +483,10 @@ test('a confirmed sidebar supplement can cancel or restore an active user turn�
   });
   client.handler = method => { if (method === 'turn/steer') throw Object.assign(new Error('Steer rejected'), { code: -32602 }); };
   await assert.rejects(supplement(false), /Steer rejected/);
-  assert.equal(controller.view(controller.find(agent.id)).final_report_pending, true);
+  assert.equal(parentReportPending(controller.find(agent.id)), true);
   client.handler = method => method === 'turn/steer' ? { turnId: 'different-turn' } : undefined;
   assert.equal((await supplement(false)).status, 'steer_unconfirmed');
-  assert.equal(controller.view(controller.find(agent.id)).final_report_pending, true);
+  assert.equal(parentReportPending(controller.find(agent.id)), true);
   client.handler = (method, { expectedTurnId }) => method === 'turn/steer' ? { turnId: expectedTurnId } : undefined;
   const outcomes = [];
   for (const report of [undefined, false, false, true, false]) {
@@ -514,7 +517,7 @@ test('late cancellation cannot retract a published report or steer a newer round
   await controller.dispatch('ui_send', { target: agent.id, message: 'Another question', report_to_parent: true });
   await assert.rejects(controller.dispatch('ui_send', args), /selected turn ended or changed/);
   assert.equal(client.calls.filter(call => call.method === 'turn/steer').length, 1);
-  assert.equal(controller.view(controller.find(agent.id)).final_report_pending, true);
+  assert.equal(parentReportPending(controller.find(agent.id)), true);
   assert.deepEqual(controller.eventsAfter().map(event => event.result), ['Already queued']);
 });
 
@@ -1541,7 +1544,7 @@ test('restart shares only an opted-in private final from the exact accepted turn
   };
   await controller.init();
   assert.deepEqual(controller.eventsAfter().map(event => [event.kind, event.turn_id, event.result]), [['completed', 'report-turn', 'report final']]);
-  assert.ok(controller.snapshot().agents.every(agent => !agent.final_report_pending));
+  assert.ok([...controller.agents.values()].every(agent => !parentReportPending(agent)));
 });
 
 test('private side questions preserve the interrupted Claude assignment through explicit UI continuation', async t => {

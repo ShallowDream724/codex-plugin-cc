@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { delegationThreadLabel } from './delegations.mjs';
 import { ownerDirectory, ensureDirectory, readJson, writeJson } from './storage.mjs';
 import { requestFingerprint } from './receipts.mjs';
 import { performance } from 'node:perf_hooks';
@@ -6,6 +7,14 @@ import { performance } from 'node:perf_hooks';
 const presenceFile = dir => join(dir, 'claude-presence.json');
 const readPresence = dir => readJson(presenceFile(dir), null);
 const busyToken = presence => presence?.state === 'busy' ? JSON.stringify([presence.instance, presence.turn_id]) : null;
+
+function relayMessage(job) {
+  const label = delegationThreadLabel(job.threadLabel) ?? delegationThreadLabel(job.threadId.slice(0, 8)) ?? 'Codex thread';
+  const ref = delegationThreadLabel(job.ref);
+  const threadId = job.threadId.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
+    `\\u{${character.codePointAt(0).toString(16)}}`);
+  return `[Codex · ${label}${ref ? ` · ${ref}` : ''}]\nthread_id: ${threadId}\n\n${job.message}`;
+}
 
 // Only lifecycle hooks change state. A delayed observation must never rewrite
 // a completed turn. Heartbeats use a separate file keyed to that exact turn.
@@ -61,14 +70,15 @@ export function createClaudeRouting({ owner, base, delegations, relay, receipts,
         if (prior.fingerprint !== fingerprint) throw new Error('Message ID already used with different content.');
         return status({ threadId, id });
       }
-      const recipient = ref ? (await delegations.resolve(threadId, ref)).owner : owner;
+      const delegation = ref ? await delegations.resolve(threadId, ref) : { owner };
+      const recipient = delegation.owner;
       const peerReceipt = await relay.status(id, { threadId });
       if (recipient !== owner) {
         if (!peerReceipt && delivery === 'queue' && !await readPresence(ownerDirectory(recipient, base))) {
           return { status: 'unavailable', reason: 'The receiving Claude session has not reported its current turn. No message was sent.' };
         }
         // enqueue verifies content even when replaying an existing receipt.
-        const record = await relay.enqueue({ id, threadId, ref, to: recipient, message, delivery, agentId, turnId });
+        const record = await relay.enqueue({ id, threadId, ref, to: recipient, message, delivery, agentId, turnId, threadLabel: delegation.threadLabel });
         if (delivery === 'steer' && record.status === 'queued') return publicStatus(await relay.waitForResult(id, 1000));
         return publicStatus(record);
       }
@@ -110,7 +120,7 @@ export function createClaudeRouting({ owner, base, delegations, relay, receipts,
         await relay.finish({ id: job.id, claimToken: job.claimToken, status: 'not_delivered', reason: 'The plugin could not confirm that the receiving Claude turn ended. No native send was attempted.' });
         continue;
       }
-      return { id: job.id, claimToken: job.claimToken, to: job.to, delivery: job.delivery, ref: job.ref, message: `[Codex · ${job.ref}]\n${job.message}` };
+      return { id: job.id, claimToken: job.claimToken, to: job.to, delivery: job.delivery, ref: job.ref, message: relayMessage(job) };
     }
     return null;
   }

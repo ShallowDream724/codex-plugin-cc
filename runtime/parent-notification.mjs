@@ -5,10 +5,12 @@ const legacyDescriptions = [
   'Send a requested report or a necessary coordination message to Claude without waiting for a reply. Share only content intended for Claude.',
 ];
 const legacySchema = { type: 'object', properties: { message: { type: 'string' } }, required: ['message'], additionalProperties: false };
+// Native threads persist the exact description with the tool schema.
+const routedDescription = 'Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat.';
 export const parentNotificationTool = {
   type: 'function',
   name: 'notify_parent',
-  description: 'Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat.',
+  description: routedDescription + ' While queued, do not resend. Check message_id with list_delegations only when confirmation is needed. A sent receipt confirms host acceptance. It does not confirm that Claude has read the message.',
   inputSchema: { ...legacySchema, properties: {
     message: { type: 'string' },
     reply_to: { type: 'string', description: 'Delegation reference from the current task or list_delegations. Omit for the current Claude task or this agent’s connected Claude chat.' },
@@ -37,7 +39,9 @@ export function isListDelegationsCall({ namespace, tool }) {
 
 export function coordinationSpec(tool) {
   if ((tool.type !== 'function' && tool.type !== undefined) || tool.namespace != null) return;
-  return parentNotificationTools.find(spec => tool.name === spec.name && tool.description === spec.description && isDeepStrictEqual(tool.inputSchema, spec.inputSchema))?.name;
+  return parentNotificationTools.find(spec => tool.name === spec.name &&
+    (tool.description === spec.description || spec === parentNotificationTool && tool.description === routedDescription) &&
+    isDeepStrictEqual(tool.inputSchema, spec.inputSchema))?.name;
 }
 
 export function isParentNotificationSpec(tool) {

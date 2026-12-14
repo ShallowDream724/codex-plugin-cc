@@ -1,6 +1,6 @@
 # Claude 会收到什么
 
-用户勾选「最终回复」并成功发送后，`final_report_pending` 表示该用户轮成功结束时会把最终回复发给 Claude。Codex 可在自己的轮次里显式发消息或查询投递状态，字段见[从 Codex 发消息](#codex-coordination)。
+Claude 派发的任务正常完成后自动回报。用户在侧栏单独发起的轮次由「最终回复」勾选框控制转交。`final_report_pending` 仅供侧栏使用。Codex 也可以单独发消息，字段见[从 Codex 发消息](#codex-coordination)。
 
 日常调用从[工具说明](#tools)和[调度 Skill](#skill)看起。模型或线程续接失败时，直接看[模型故障](#models)或[其他报错](#errors)。[工具结果与通知](#results)列出 Codex 在什么时候把什么内容交给 Claude。
 
@@ -146,17 +146,26 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 
 ### `notify_parent`
 
-**原文**　Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat.
+**原文**　Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat. While queued, do not resend. Check message_id with list_delegations only when confirmation is needed. A sent receipt confirms host acceptance. It does not confirm that Claude has read the message.
 
-**中文**　向分配任务的 Claude 会话主动发送一条消息。仅分享准备发给该会话的内容。
+**中文**　向分配任务的 Claude 会话主动发送一条消息。仅分享准备发给该会话的内容。排队期间请勿重发。确需确认时，才用 `list_delegations` 查询 `message_id`。`sent` 表示宿主已接收，无法据此判断 Claude 是否已读。
 
 | 字段 | 是否必填与取值 | 原文 | 中文 |
 |---|---|---|---|
 | `message` | 必填，非空字符串 | — | 要发送的正文。 |
-| `reply_to` | 可选，委派引用 | Delegation reference from the current task or list_delegations. Omit to reply to your current Claude task. | 使用当前任务或 `list_delegations` 返回的引用。对正在执行的 Claude 任务直接回报时可省略。 |
+| `reply_to` | 可选，委派引用 | Delegation reference from the current task or list_delegations. Omit for the current Claude task or this agent’s connected Claude chat. | 使用当前任务或 `list_delegations` 返回的引用。发给当前委派方或该代理连接的 Claude 会话时可省略。 |
 | `delivery` | 可选，`steer` 或 `queue` | Use steer for time-sensitive coordination or queue for delivery after the current Claude turn. | 时间敏感的消息用 `steer` 尽早发给 Claude。默认 `queue`，等收件方当前轮结束后交付。 |
 
 例如在侧栏开启的私人轮次中，先调用 `list_delegations` 确认目标，再用 `{"message":"The export check passed.","reply_to":"D1","delivery":"queue"}` 向相应的 Claude 会话发送正文。任务处理可在工具返回后继续。普通代理如需等 Claude 回答，使用原生 `request_user_input`。
+
+跨会话回信在收件方显示原委派的名字、线程内编号和完整线程 ID。缺少名字时以线程 ID 前 8 位代替。收件方可直接把完整 ID 作为 `followup_task` 的 `target`。
+
+```text
+[Codex · 通信测试 · D1]
+thread_id: 019c18ee-af36-738e-a420-610e953eabd1
+
+跨会话验证成功
+```
 
 ### `list_delegations`
 
@@ -292,7 +301,6 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
   "error": null,
   "turn_origin": "parent",
   "delegation_ref": "D1",
-  "final_report_pending": false,
   "context_source": "claude",
   "user_paused": false,
   "user_control_status": null,
@@ -339,20 +347,18 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
 空闲时沿用原生线程开新轮，返回代理当前状态。`context_source` 沿用原值，本次结果不再带初始 `context_snapshot`。
 
 ```json
-{"id":"6264227e-386f-4c8c-b3f9-0d830d022b46","agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","thread_id":"019c18e6-e7c0-7550-b2a7-54b131373b88","name":"export-review","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18e9-c9c6-7be3-b00d-19bc627765c1","error":null,"turn_origin":"parent","delegation_ref":"D4","final_report_pending":false,"context_source":"claude","user_paused":false,"user_control_status":null,"pending_requests":[]}
+{"id":"6264227e-386f-4c8c-b3f9-0d830d022b46","agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","thread_id":"019c18e6-e7c0-7550-b2a7-54b131373b88","name":"export-review","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18e9-c9c6-7be3-b00d-19bc627765c1","error":null,"turn_origin":"parent","delegation_ref":"D4","context_source":"claude","user_paused":false,"user_control_status":null,"pending_requests":[]}
 ```
 
 已归属本会话的运行中代理返回前述 `steered` 或 `steer_unconfirmed` 小回执。若 `followup_task` 成功在仍运行的私有轮次中分配父级工作，该轮改归父级，之后的结果可交付 Claude；这条操作此前从私有轮次观察到的最终文本不会回填。若原轮在引导前已经结束，操作可新开父级轮次。［`runtime/agents.mjs` · `followup, send`，`test/agents.test.mjs:180–243,265–273`］
 
-接管空闲的外部 Codex 线程时，生成插件代理 ID，保留原生线程 ID 和原生历史，`context_source` 是 `codex`。本次任务也有 `delegation_ref`。样例使用该线程已记录的一项原客户端动态工具。
+接管空闲的外部 Codex 线程时，生成插件代理 ID，保留原生线程 ID 和原生历史，`context_source` 是 `codex`。本次任务也有 `delegation_ref`。
 
 ```json
-{"id":"6409f3b8-1a03-4960-ba45-b76c2027260a","agent_id":"6409f3b8-1a03-4960-ba45-b76c2027260a","thread_id":"019c18ee-af36-738e-a420-610e953eabd1","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18eb-d4a0-7796-9cc6-d432012288cc","error":null,"turn_origin":"parent","delegation_ref":"D1","final_report_pending":false,"context_source":"codex","user_paused":false,"user_control_status":null,"pending_requests":[],"client_tools_unavailable":{"status":"known","tools":["client.lookup"]},"limitations":["Original client dynamic tools are unavailable here. Continue in the original Codex client if those tools are needed."]}
+{"id":"6409f3b8-1a03-4960-ba45-b76c2027260a","agent_id":"6409f3b8-1a03-4960-ba45-b76c2027260a","thread_id":"019c18ee-af36-738e-a420-610e953eabd1","cwd":"C:\\work\\example","model":"gpt-6.2-sol","reasoning_effort":"high","status":"running","activity":"working","turn_id":"019c18eb-d4a0-7796-9cc6-d432012288cc","error":null,"turn_origin":"parent","delegation_ref":"D1","context_source":"codex","user_paused":false,"user_control_status":null,"pending_requests":[]}
 ```
 
-- 已核实确有动态工具时，固定提示意为“此处无法使用原客户端的动态工具。若需要这些工具，请在原 Codex 客户端继续。”工具名称来自原生会话元数据。
-- 已核实原客户端专属工具列表为空时，`client_tools_unavailable` 为 `{"status":"known","tools":[]}`，省略 `limitations`。缺失的插件协调工具由线程级 MCP 提供。
-- 无法核实时，`client_tools_unavailable` 为 `{"status":"unknown","tools":[]}`，`limitations` 的原文是 `The original client’s dynamic tools could not be verified. If a needed tool is unavailable here, continue in the original Codex client.`，意为“未能核实原客户端的动态工具。如果此处缺少必要工具，请在原 Codex 客户端继续。”［`runtime/agents.mjs` · `followup`，`runtime/roles.mjs:53–74`］
+接管成功时省略原客户端工具清单和可用性推测。父级任务实际调用了无法使用的原客户端工具时，才按工具名去重报告。
 
 ### `list_agents`
 
@@ -365,7 +371,7 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
     "thread_id":"019c18e6-e7c0-7550-b2a7-54b131373b88","name":"export-review","cwd":"C:\\work\\example",
     "model":"gpt-6.2-sol","reasoning_effort":"high","status":"waiting","activity":"waiting for parent question",
     "turn_id":"019c18e9-c9c6-7be3-b00d-19bc627765c1","error":null,"turn_origin":"parent","context_source":"claude",
-    "delegation_ref":"D4","final_report_pending":false,
+    "delegation_ref":"D4",
     "user_paused":false,"user_control_status":null,
     "pending_requests":[{"method":"item/tool/requestUserInput","threadId":"019c18e6-e7c0-7550-b2a7-54b131373b88","turnId":"019c18e9-c9c6-7be3-b00d-19bc627765c1","questions":[{"id":"platform","header":"Platform","question":"Which platform should I test?","options":[{"label":"Windows","description":"Check the Windows export."},{"label":"Linux","description":"Check the Linux export."}]}],"request_id":"481","reply_format":{"answers":{"platform":{"answers":["<text>"]}}}}]
   }]
@@ -951,8 +957,6 @@ Codex 已在此线程接收了使用 `gpt-6.2-sol` 的轮次 `019a6d28-51fe-7c59
 | `:835`，原生 `thread/resume` 返回了其他线程的 ID；一般继续与模型替换均可到达 | `Codex returned a different thread while resuming thread 4f937aa0-f132-4a60-8a1a-32c37cee2b74. No task was sent. Verify the original thread in Codex before retrying.` | Codex 恢复线程 `4f937aa0-f132-4a60-8a1a-32c37cee2b74` 时返回了另一个线程。未发送任务。请在 Codex 中核对原线程后重试。 |
 | `:838`–`:839`，初次读取为空闲，但恢复订阅时无法确认，注册已存在 | `Codex could not confirm that thread 4f937aa0-f132-4a60-8a1a-32c37cee2b74 was idle during resume. No task was sent. Once the thread is idle in Codex, close this agent and call followup_task with the original thread ID and your intended message.` | Codex 恢复线程 `4f937aa0-f132-4a60-8a1a-32c37cee2b74` 时未能确认其处于空闲状态。未发送任务。请等线程在 Codex 中空闲后关闭此代理，再用原线程 ID 和要发送的消息调用 `followup_task`。 |
 | `:1385`，已接管线程调用原客户端的动态工具，每个工具名首次失败时通知。工具名缺失时用 `(unknown)` | `Original client dynamic tool desktop_tool is unavailable here. Continue the thread in its original Codex client if needed.` | 此处无法使用原客户端的动态工具 `desktop_tool`。如需此工具，请在原 Codex 客户端继续该线程。 |
-| 当前 `runtime/agents.mjs:763`，接管已成功，但未能核实原客户端的动态工具；实测 `client_tools_unavailable: {status:"unknown",tools:[]}`，文字在 `limitations[0]` | `The original client’s dynamic tools could not be verified. If a needed tool is unavailable here, continue in the original Codex client.` | 无法核实原客户端的动态工具。如果此处无法使用所需工具，请在原 Codex 客户端继续。 |
-| 当前 `runtime/agents.mjs:764`，接管已成功，已确知原客户端包含动态工具；确认工具列表为空时省略 `limitations` | `Original client dynamic tools are unavailable here. Continue in the original Codex client if those tools are needed.` | 此处无法使用原客户端的动态工具。如需这些工具，请在原 Codex 客户端继续。 |
 
 以下是实测的完整工具文案，均返回 `error.code: bridge_error`。裸 UUID 也可能是当前会话外的代理 ID，显式 `codex://threads/…` 链接则明确是 native thread。
 

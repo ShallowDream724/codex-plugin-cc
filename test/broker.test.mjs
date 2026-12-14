@@ -243,6 +243,20 @@ test('same mutation receipt cannot create a duplicate worker', async t => {
   assert.equal(controller.calls.length, 1);
 });
 
+test('legacy action replay keeps user sharing state local and omits stale adoption warnings', async t => {
+  const receipts = {
+    parent: { operation: 'followup_task', status: 'done', result: {
+      id: 'a', thread_id: 'native', final_report_pending: false, parent_notification: 'native_tool_missing',
+      client_tools_unavailable: { status: 'unknown', tools: [] }, limitations: ['Unverified tools'],
+    } },
+    user: { operation: 'ui_send', status: 'done', result: { final_report_pending: true } },
+  };
+  const { post, controller } = await setup(t, { receipts });
+  assert.deepEqual((await post({ operation: 'followup_task', requestId: 'parent' })).body, { id: 'a', thread_id: 'native' });
+  assert.deepEqual((await post({ operation: 'ui_send', requestId: 'user' })).body, { final_report_pending: true });
+  assert.equal(controller.calls.length, 0);
+});
+
 test('a crash receipt fails explicitly rather than replaying work', async t => {
   const { post, controller } = await setup(t, { receipts: { call1: { operation: 'spawn_agent', status: 'inflight' } } });
   const result = await post({ operation: 'spawn_agent', requestId: 'call1', args: { context_mode: 'none' } });

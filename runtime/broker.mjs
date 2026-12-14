@@ -187,7 +187,15 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
         if (previous.operation !== operation || (previous.fingerprint && previous.fingerprint !== fingerprint)) {
           throw Object.assign(new Error('This tool-call ID was already used with different input.'), { code: 'request_id_conflict' });
         }
-        if (previous.status === 'done') return previous.result;
+        if (previous.status === 'done') {
+          // A replay after an upgrade may carry the previous agent view.
+          if (!UI_MUTATIONS.has(operation) && previous.result && typeof previous.result === 'object'
+              && ('final_report_pending' in previous.result || 'client_tools_unavailable' in previous.result || 'parent_notification' in previous.result)) {
+            const { final_report_pending, parent_notification, client_tools_unavailable, limitations, ...visible } = previous.result;
+            return visible;
+          }
+          return previous.result;
+        }
         if (previous.status === 'failed') throw Object.assign(new Error(previous.error.message), previous.error);
         throw Object.assign(new Error('This action may already have been submitted. Inspect list_agents before issuing a new action.'), { code: 'ambiguous_action' });
       }

@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { loadSettings, permissionParams } from './settings.mjs';
-import { loadGuidance, defaultRole, resolveNativeDefault, externalClientTools } from './roles.mjs';
+import { loadGuidance, defaultRole, resolveNativeDefault, externalCoordinationTools } from './roles.mjs';
 import { isParentNotificationCall, isListDelegationsCall, listDelegationsTool, normalizeListDelegationsArgs, normalizeNotificationArgs, parentNotificationTool, parentNotificationTools, parentReportPending } from './parent-notification.mjs';
 import { claudeMessagingServer, withClaudeMessaging } from './claude-messaging.mjs';
 import { prepareAttachments, directUserInput } from './attachments.mjs';
@@ -183,7 +183,6 @@ export class AgentController extends EventEmitter {
       turn_id: a.turnId, error: a.turnOrigin === 'user' && !metrics ? null : a.error ?? null,
       turn_origin: a.turnOrigin ?? 'parent',
       ...(a.lastDelegationRef && a.turnOrigin !== 'user' && !a.pendingDelegationStart && !(a.pendingDelegationSteer && a.pendingDelegationSteer.turnId === a.turnId) ? { delegation_ref: a.lastDelegationRef } : {}),
-      final_report_pending: parentReportPending(a),
       ...(a.modelRecovery ? { model_recovery: { model: a.modelRecovery.model, reason: a.modelRecovery.reason } } : {}),
       context_source: a.contextSource ?? 'unknown',
       user_paused: !!a.userPaused, user_control_status: a.userControlStatus ?? null,
@@ -362,7 +361,7 @@ export class AgentController extends EventEmitter {
   }
 
   async prepareDelegation(a, message, action) {
-    return this.delegations?.prepare({ threadId: a.threadId, requestId: action?.requestId ?? randomUUID(), message });
+    return this.delegations?.prepare({ threadId: a.threadId, requestId: action?.requestId ?? randomUUID(), message, threadName: a.name });
   }
 
   async acceptStartedDelegation(a, turnId) {
@@ -1008,7 +1007,7 @@ export class AgentController extends EventEmitter {
       const thread = response?.thread;
       if (thread?.id !== id || !nonempty(thread.cwd) || !path.posix.isAbsolute(thread.cwd) && !path.win32.isAbsolute(thread.cwd)) throw new Error('Native thread metadata has no matching ID and absolute cwd.');
       if (!['idle', 'notLoaded'].includes(thread.status?.type)) throw new Error(`Native thread status is ${thread.status?.type ?? 'unknown'}; active or unconfirmed external threads cannot be adopted.`);
-      const { parentNotification, coordinationTools, ...clientTools } = await externalClientTools(thread);
+      const { parentNotification, coordinationTools } = await externalCoordinationTools(thread);
       if (this.stopAllInProgress || this.stopAllEpoch !== stopAllEpoch) throw new Error('A user stop-all action interrupted adoption; retry afterward.');
       const createdAtMs = Number.isFinite(thread.createdAt) && thread.createdAt > 0 && Number.isSafeInteger(thread.createdAt * 1000) ? thread.createdAt * 1000 : null;
       const lastActivityAtMs = Number.isFinite(thread.updatedAt) && thread.updatedAt > 0 ? thread.updatedAt * 1000 : null;
@@ -1021,13 +1020,7 @@ export class AgentController extends EventEmitter {
       try {
         await this.persist();
         if (a.userPaused) throw new Error(`Agent ${a.id} remains paused by the user. Resume it with a direct user message in the interface.`);
-        const result = await this.send(a, message, { followup: true, existingReservation: reservation, action });
-        const limitation = clientTools.status === 'unknown'
-          ? 'The original client’s dynamic tools could not be verified. If a needed tool is unavailable here, continue in the original Codex client.'
-          : clientTools.tools.length ? 'Original client dynamic tools are unavailable here. Continue in the original Codex client if those tools are needed.' : undefined;
-        const outcome = { ...result, client_tools_unavailable: clientTools, ...(limitation ? { limitations: [limitation] } : {}) };
-        if (action?.outcome === result) action.outcome = outcome;
-        return outcome;
+        return await this.send(a, message, { followup: true, existingReservation: reservation, action });
       } catch (error) {
         if (['agent_model_unavailable', 'model_catalog_unavailable', 'thread_writer_conflict'].includes(error.code)) throw error;
         const failure = new Error(`Thread ${id} is registered as agent ${a.id}. ${error.message} Inspect the thread in Codex or retry using this agent ID; do not create replacement work.`, { cause: error });

@@ -5,27 +5,53 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { ClaudeRelayStore } from '../runtime/claude-relay.mjs';
 import { createClaudeRouting, recordClaudePresence } from '../runtime/claude-routing.mjs';
+import { DelegationStore } from '../runtime/delegations.mjs';
 import { MemoryReceipts } from '../runtime/receipts.mjs';
 import { ownerDirectory } from '../runtime/storage.mjs';
 
 test('a queued reply waits when its recipient turns busy before dispatch and cannot be replayed to another chat', async t => {
   const base = await mkdtemp(join(tmpdir(), 'codex-relay-race-'));
   t.after(() => rm(base, { recursive: true, force: true }));
-  const relay = await ClaudeRelayStore.open(join(base, 'outgoing'));
-  const routing = createClaudeRouting({ owner: 'source', base, relay, receipts: new MemoryReceipts(),
-    delegations: { resolve: async () => ({ owner: 'recipient' }) } });
+  const threadId = '12345678-1234-4234-8234-123456789abc';
+  const delegations = new DelegationStore({ owner: 'recipient', base });
+  const threadName = `通信\r\n测试]\u2028\u202e·<${'案'.repeat(50)}`;
+  const { ref } = await delegations.prepare({ threadId, requestId: 'delegate', message: 'Review this', threadName });
+  await delegations.accept({ threadId, ref });
+  const directory = join(base, 'outgoing');
+  let relay = await ClaudeRelayStore.open(directory);
+  const connect = () => createClaudeRouting({ owner: 'source', base, relay, receipts: new MemoryReceipts(), delegations });
+  let routing = connect();
   const setPresence = state => recordClaudePresence(ownerDirectory('recipient', base), { state, instance: 'host', turn_id: 'work' });
   await setPresence('idle');
-  const message = { threadId: 'thread', ref: 'D1', delivery: 'queue', message: 'Ready for review', requestId: 'call', agentId: 'agent', turnId: 'turn' };
+  const message = { threadId, ref, delivery: 'queue', message: 'Ready for review', requestId: 'call', agentId: 'local-agent-only', turnId: 'turn' };
   const receipt = await routing.send(message);
   await setPresence('busy');
   assert.equal(await routing.claim(), null);
+  relay = await ClaudeRelayStore.open(directory);
+  routing = connect();
   await setPresence('idle');
   const job = await routing.claim();
   assert.equal(job.id, receipt.message_id);
   assert.equal(job.to, 'recipient');
+  assert.equal(job.message, `[Codex · 通信 测试 ${'案'.repeat(41)}… · D1]\nthread_id: ${threadId}\n\n${message.message}`);
   await relay.finish({ id: job.id, claimToken: job.claimToken, status: 'sent' });
   assert.deepEqual(await routing.send(message), { message_id: job.id, status: 'sent' });
   await assert.rejects(routing.send({ ...message, ref: undefined }), /different recipient/);
   assert.equal(await routing.claim(), null);
+});
+
+test('a relay queued before name snapshots uses its original thread ID', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'codex-relay-legacy-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const directory = join(base, 'outgoing');
+  const threadId = '12345678-1234-4234-8234-123456789abc';
+  const input = { id: 'legacy', threadId, ref: 'D1', to: 'recipient', message: 'Already queued', delivery: 'queue', agentId: 'local-id', turnId: 'turn' };
+  const original = await ClaudeRelayStore.open(directory);
+  const receipt = await original.enqueue(input);
+  const relay = await ClaudeRelayStore.open(directory);
+  assert.deepEqual(await relay.enqueue({ ...input, threadLabel: 'Name added later' }), receipt);
+  await recordClaudePresence(ownerDirectory('recipient', base), { state: 'idle', instance: 'host' });
+  const routing = createClaudeRouting({ owner: 'source', base, relay });
+  const job = await routing.claim();
+  assert.equal(job.message, `[Codex · 12345678 · D1]\nthread_id: ${threadId}\n\n${input.message}`);
 });

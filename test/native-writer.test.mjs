@@ -111,7 +111,8 @@ enable_request_compression = false
   const [ownerA, ownerB] = owners;
   await Promise.all(owners.map(owner => recordClaudePresence(directory(owner), { state: 'idle', instance: owner })));
   const [a, b] = await Promise.all(owners.map(endpointFor));
-  const first = await request(a, 'spawn_agent', { cwd, message: seed, context_mode: 'none' }, 'a-first');
+  const originalName = '通信测试';
+  const first = await request(a, 'spawn_agent', { cwd, message: seed, name: originalName, context_mode: 'none' }, 'a-first');
   const target = `codex://threads/${first.thread_id}`;
   assert.ok(first.thread_id && first.delegation_ref);
   await confirmCompletion(a, first, seed);
@@ -125,17 +126,17 @@ enable_request_compression = false
   assert.equal(second.thread_id, first.thread_id);
   assert.ok(second.delegation_ref && second.delegation_ref !== first.delegation_ref);
   await confirmCompletion(b, second, followB);
-  await confirmReply(b, ownerA, replies.get(followB));
+  const replyTarget = await confirmReply(b, ownerA, replies.get(followB), first.thread_id, originalName);
 
   const aAgain = await endpointFor(ownerA);
   assert.notEqual(aAgain.token, a.token);
   assert.equal((await request(b, 'health')).ready, true);
   replies.set(followA, { callId: 'call_reply_to_b', ref: second.delegation_ref, message: 'Native reply from A to B.' });
-  const third = await request(aAgain, 'followup_task', { target, message: followA }, 'a-shared');
+  const third = await request(aAgain, 'followup_task', { target: replyTarget, message: followA }, 'a-shared');
   assert.equal(third.thread_id, first.thread_id);
   assert.equal(third.agent_id, first.agent_id);
   await confirmCompletion(aAgain, third, followA);
-  await confirmReply(aAgain, ownerB, replies.get(followA));
+  await confirmReply(aAgain, ownerB, replies.get(followA), first.thread_id);
   assert.equal(await readJson(join(directory(ownerB), 'endpoint.json'), null), null);
 
   assert.deepEqual(turns.map(({ task }) => task), [seed, warmup, followB, followB, followB, followA, followA, followA]);
@@ -164,12 +165,13 @@ async function confirmCompletion(endpoint, agent, task) {
   assert.deepEqual(confirmation.confirmed, [result.delivery_id]);
 }
 
-async function confirmReply(endpoint, to, { ref, message }) {
+async function confirmReply(endpoint, to, { ref, message }, threadId, label = threadId.slice(0, 8)) {
   const { relay } = await request(endpoint, 'observe', { relay: true });
   assert.ok(relay, 'Claude did not receive a relay to send.');
-  assert.deepEqual({ to: relay.to, message: relay.message }, { to, message: `[Codex · ${ref}]\n${message}` });
+  assert.deepEqual({ to: relay.to, message: relay.message }, { to, message: `[Codex · ${label} · ${ref}]\nthread_id: ${threadId}\n\n${message}` });
   const receipt = await request(endpoint, 'relay_finish', { id: relay.id, claimToken: relay.claimToken, status: 'sent' });
   assert.equal(receipt.status, 'sent');
+  return relay.message.split('\n')[1].slice('thread_id: '.length);
 }
 
 function toolCall(tools, name, callId, args) {

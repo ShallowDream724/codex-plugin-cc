@@ -72,7 +72,9 @@ Claude 将选中的目标和原任务交给 `followup_task`，普通续接和恢
 
 显式 `notify_parent` 可根据当前任务或指定的历史委派找到收件方。收件方仍是当前 Claude 会话时，消息继续使用事件队列：`queue` 等主轮结束后由 `prompt.submit` 提交，`steer` 可由 `wait_agent` 领取，或在 `turn.step` 响应产生工具调用后、`session.append{door:'tool-result'}` 保留工具结果后，以公开 `session.append` 追加 user-role 注记。观察周期为 10 秒，主轮正常结束也触发检查。工具结果路径先确认属于本插件 `wait_agent` 的已保留事件，再尝试领取其他事件。两个入口都捕获原主轮 ID，异步返回后核对当前轮和取消信号。
 
-指定其他 Claude 会话的引用时，`runtime/claude-routing.mjs` 解析收件方，`runtime/claude-relay.mjs` 持久化消息，`hooks/relay.js` 通过宿主 `session.send` 发送。`steer` 尽早提交。`queue` 在出队时再读一次收件方的轮次状态，仍忙就继续等待。宿主接口把检查和接收分为两步，两步之间收件方可能又开启新轮。首次入队前取不到收件方状态，返回 `unavailable`。排队后状态长期失联且经过恢复宽限，插件返回 `not_delivered`，并说明消息未提交。
+指定其他 Claude 会话的引用时，`runtime/claude-routing.mjs` 解析收件方，`runtime/claude-relay.mjs` 持久化消息，`hooks/relay.js` 通过宿主 `session.send` 发送。委派时记录原代理名，跨会话消息入队时保存该名称，显示时最多 48 个字符。缺少名称时显示线程 ID 前 8 位。正文前另附完整线程 ID 和委派编号。名称只参与展示，沿用原消息去重规则。
+
+`steer` 尽早提交。`queue` 在出队时再读一次收件方的轮次状态，仍忙就继续等待。宿主接口把检查和接收分为两步，两步之间收件方可能又开启新轮。首次入队前取不到收件方状态，返回 `unavailable`。排队后状态长期失联且经过恢复宽限，插件返回 `not_delivered`，并说明消息未提交。
 
 宿主返回 `isDelivered: true` 时记作 `sent`，表示收件箱已接收。返回 `isDelivered: false` 时记作 `not_delivered` 并保留宿主给出的原因。调用结果不明时返回 `unknown`，保留回执以防重复发送。当前会话的 `sent` 由已留存事件的确认产生。两种路径都可凭本线程的 `message_id` 查询。
 
@@ -146,7 +148,7 @@ turn/start 的明确 RPC 拒绝产生本代理 failed；没有启动证据的传
 
 批量关闭先解析选择器并固定代理集合；except 仅用于 all，活动项逐项跳过。内部关闭 ID 列表用于 hook 过滤迟到交付，模型只收到数量和例外。卸订阅后若因新活动拒绝关闭，必须恢复订阅；恢复失败保留未加载/不明状态和可操作错误，不能伪装仍在收取事件。
 
-外部续接支持原生 UUID 或 Codex 深链接，按原生 cwd 与历史登记。同一目标的首次登记串行，活跃或状态不明的外部线程拒绝接入。`runtime/roles.mjs` 用首条原生元数据确认插件动态工具及原客户端专属工具。原生恢复保留已有动态工具定义，缺失的插件工具通过 `thread/resume.config` 注册线程级 MCP，调用时核对签名范围和 Codex 提供的线程身份。若空闲线程沿用了已加载配置，释放本连接的订阅后重试并核对工具注册。其他原客户端专属工具由 `client_tools_unavailable` 报告，其调用失败按工具去重通知。
+外部续接支持原生 UUID 或 Codex 深链接，按原生 cwd 与历史登记。同一目标的首次登记串行，活跃或状态不明的外部线程拒绝接入。`runtime/roles.mjs` 用首条原生元数据识别本插件的动态工具，兼容旧版工具说明和参数。原生恢复保留已有动态工具定义，缺失的插件工具通过 `thread/resume.config` 注册线程级 MCP，调用时核对签名范围和 Codex 提供的线程身份。若空闲线程沿用了已加载配置，释放本连接的订阅后重试并核对工具注册。父级任务调用原客户端专属工具失败时，才按工具名去重报告 `client_tools_unavailable`。Claude 收到的代理信息和旧动作回执省略原客户端工具清单与侧栏专用的 `final_report_pending`。
 
 同连接的已加载代理直接开始下一轮。恢复线程遇到原生 `thread_writer_conflict` 时，`runtime/writer-handoff.mjs` 用线程 ID 的哈希查找最近登记写入者的本机线索，核对原会话的 endpoint 与 PID，再向该桥接进程发出鉴权请求。线索只用于定位，同一线程的写入权限始终由 Codex 授予。
 

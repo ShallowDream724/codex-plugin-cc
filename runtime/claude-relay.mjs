@@ -12,15 +12,17 @@ const filename = id => {
   return `${digest(id)}.json`;
 };
 
-function relayJob({ id, threadId, ref, to, message, delivery, agentId, turnId }) {
+function relayJob({ id, threadId, ref, to, message, delivery, agentId, turnId, threadLabel }) {
   if (![id, threadId, ref, to, agentId, turnId].every(validId) || typeof message !== 'string' || !message.trim() ||
       !['steer', 'queue'].includes(delivery)) {
     throw new Error('Invalid Claude relay job.');
   }
-  return { id, threadId, ref, to, message, delivery, agentId, turnId };
+  return { id, threadId, ref, to, message, delivery, agentId, turnId,
+    ...(typeof threadLabel === 'string' && threadLabel.length <= 96 ? { threadLabel } : {}) };
 }
 
 function fingerprint({ id, threadId, ref, to, message, delivery, agentId, turnId }) {
+  // The display label is a snapshot. Its presence does not change a queued message's identity.
   return digest(JSON.stringify([id, threadId, ref, to, message, delivery, agentId, turnId]));
 }
 

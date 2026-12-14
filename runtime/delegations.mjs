@@ -18,6 +18,12 @@ const identity = (owner, threadId, requestId) => digest(JSON.stringify([owner, t
 const summary = message => message.replace(/[\s\p{Cc}]+/gu, ' ').trim()
   .replace(/^(.{159})..+$/u, (_, prefix) => `${prefix.trimEnd()}…`);
 
+export function delegationThreadLabel(value) {
+  if (typeof value !== 'string') return undefined;
+  const label = value.replace(/[\s\p{Cc}\p{Cf}\[\]·<>`\\]+/gu, ' ').trim();
+  return label.replace(/^(.{47})..+$/u, (_, prefix) => `${prefix.trimEnd()}…`) || undefined;
+}
+
 const view = record => ({ ref: record.ref, summary: record.summary, created_at_ms: record.created_at_ms });
 const missingDelegation = () => Object.assign(new Error('No accepted Claude delegation matches this reference on this Codex thread.'), { code: 'delegation_not_found' });
 
@@ -100,7 +106,7 @@ export class DelegationStore {
     return state;
   }
 
-  async prepare({ threadId, requestId, message }) {
+  async prepare({ threadId, requestId, message, threadName }) {
     const thread = this.#threadDirectory(threadId);
     if (!validId(requestId) || typeof message !== 'string' || !message.trim()) {
       throw new Error('A valid action request id and task message are required.');
@@ -119,10 +125,12 @@ export class DelegationStore {
         if (record.messageHash !== messageHash) throw new Error('This action request id already identifies a different Claude delegation message.');
         return view(record);
       }
+      const threadLabel = delegationThreadLabel(threadName);
       const record = {
         ref: `D${state.records.length + 1}`,
         version: 1, owner: this.owner, threadId, requestId, identity: hash, messageHash,
         summary: summary(message), created_at_ms: Date.now(),
+        ...(threadLabel ? { threadLabel } : {}),
       };
       // Commit the action identity and its ordinal in one publication.
       state.records.push(record);
@@ -151,7 +159,7 @@ export class DelegationStore {
     if (!ordinal(ref)) throw missingDelegation();
     const record = await this.#readAccepted(thread, threadId, ref);
     if (!record) throw missingDelegation();
-    return { owner: record.owner, ...view(record) };
+    return { owner: record.owner, ...view(record), ...(record.threadLabel ? { threadLabel: record.threadLabel } : {}) };
   }
 
   async list(threadId, { limit = PAGE_SIZE, before } = {}) {

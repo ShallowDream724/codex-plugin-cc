@@ -207,7 +207,7 @@ async function exerciseColdCoordination(t) {
   await a.emit('turn.complete', { turnId: 'claude-a-peer', reason: 'answer' });
   await b.observe();
   await eventually(() => received.length === 1, 'Claude B did not send the queued peer reply to Claude A.');
-  assert.deepEqual(received, [{ from: ownerB, to: ownerA, text: `[Codex · ${cold.delegation_ref}]\n${peerNote}` }]);
+  assert.deepEqual(received, [{ from: ownerB, to: ownerA, text: `[Codex · ${threadId.slice(0, 8)} · ${cold.delegation_ref}]\nthread_id: ${threadId}\n\n${peerNote}` }]);
   await signalFixture('peer-turn', 'status');
   const peerSent = { message_id: fromB.first.message_id, status: 'sent' };
   assert.deepEqual(await resultFor('peer-turn', 'delivered'), { receipt: peerSent, replay: peerSent });

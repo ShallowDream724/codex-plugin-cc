@@ -52,8 +52,8 @@ export async function resolveNativeDefault({ readConfig, cwd, guidance, roleFile
 }
 
 // Inspect only the first rollout record, never the conversation history.
-export async function externalClientTools(thread) {
-  const unknown = { status: 'unknown', tools: [] };
+export async function externalCoordinationTools(thread) {
+  const unknown = {};
   if (typeof thread.path !== 'string' || !path.isAbsolute(thread.path)) return unknown;
   let file;
   try {
@@ -65,7 +65,7 @@ export async function externalClientTools(thread) {
     if (record.type !== 'session_meta' || record.payload?.id !== thread.id) return unknown;
     const specs = record.payload.dynamic_tools ?? [];
     if (!Array.isArray(specs)) return unknown;
-    const names = [], coordinationTools = [];
+    const coordinationTools = [];
     let parentNotification = false;
     for (const tool of specs) {
       if (typeof tool?.name !== 'string') return unknown;
@@ -74,15 +74,9 @@ export async function externalClientTools(thread) {
         coordinationTools.push(coordination);
       } else if (isParentNotificationSpec(tool)) {
         parentNotification = true;
-      } else if (tool.type === 'namespace') {
-        if (!Array.isArray(tool.tools)) return unknown;
-        for (const nested of tool.tools) { if (typeof nested?.name !== 'string') return unknown; names.push(`${tool.name}.${nested.name}`); }
-      } else {
-        if (tool.namespace != null && typeof tool.namespace !== 'string') return unknown;
-        names.push(tool.namespace == null ? tool.name : `${tool.namespace}.${tool.name}`);
       }
     }
-    return { status: 'known', tools: names, ...(coordinationTools.length ? { coordinationTools } : {}), ...(parentNotification ? { parentNotification } : {}) };
+    return { ...(coordinationTools.length ? { coordinationTools } : {}), ...(parentNotification ? { parentNotification } : {}) };
   } catch { return unknown; }
   finally { await file?.close().catch(() => {}); }
 }

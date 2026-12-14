@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, readdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { AgentController } from '../runtime/agents.mjs';
-import { externalClientTools, loadGuidance, resolveNativeDefault } from '../runtime/roles.mjs';
+import { externalCoordinationTools, loadGuidance, resolveNativeDefault } from '../runtime/roles.mjs';
 import { loadSettings } from '../runtime/settings.mjs';
 import { parentNotificationTool } from '../runtime/parent-notification.mjs';
 import { claudeMessagingScope } from '../runtime/claude-messaging.mjs';
@@ -65,8 +65,9 @@ test('adoption validates metadata, serializes first adoption, and retains native
   await assert.rejects(c.dispatch('followup_task', { target: UUID, message: 'duplicate' }), /already being adopted/);
   release({ thread: { id: UUID, cwd: '/native', status: { type: 'idle' } } });
   const agent = await first; assert.equal(agent.cwd, '/native'); assert.equal(agent.thread_id, UUID);
-  assert.deepEqual(agent.client_tools_unavailable, { status: 'unknown', tools: [] });
-  assert.match(agent.limitations[0], /dynamic tools could not be verified/);
+  assert.ok(!Object.hasOwn(agent, 'client_tools_unavailable') && !Object.hasOwn(agent, 'limitations'));
+  assert.ok(!Object.hasOwn(agent, 'final_report_pending'));
+  assert.deepEqual(c.eventsAfter(0), []);
   client.emit('request', { id: 9, method: 'item/tool/call', params: { threadId: UUID, turnId: agent.turn_id, tool: 'desktop_tool', arguments: {} } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(client.lastReply.result.success, false); assert.match(client.lastReply.result.contentItems[0].text, /original Codex client/);
@@ -81,7 +82,7 @@ test('adoption validates metadata, serializes first adoption, and retains native
   assert.equal(client.calls.filter(x => x.method === 'turn/start').length, 1);
 });
 
-test('adoption reports unavailable original-client tools only when present in known metadata', async t => {
+test('adoption remains silent about unused client tools even when their names are known', async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'adopt-tools-')); t.after(() => rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'thread.jsonl');
   for (const names of [[], ['desktop_tool']]) {
@@ -90,10 +91,9 @@ test('adoption reports unavailable original-client tools only when present in kn
     await writeFile(file, JSON.stringify(meta) + '\n');
     client.handler = method => method === 'thread/read' ? { thread: { id: UUID, cwd: '/native', path: file, status: { type: 'idle' } } } : undefined;
     const result = await c.dispatch('followup_task', { target: UUID, message: 'Continue' });
-    assert.deepEqual(result.client_tools_unavailable, { status: 'known', tools: names });
-    if (names.length) assert.match(result.limitations[0], /dynamic tools are unavailable here/);
+    assert.ok(!Object.hasOwn(result, 'client_tools_unavailable') && !Object.hasOwn(result, 'limitations'));
+    assert.deepEqual(c.eventsAfter(0), []);
     assert.equal(result.parent_notification, undefined);
-    assert.equal(result.limitations?.length ?? 0, names.length ? 1 : 0);
   }
 });
 
@@ -103,7 +103,8 @@ test('adoption restores the plugin notification tool and rejects foreign namesak
   const { type, ...legacyTool } = parentNotificationTool;
   legacyTool.description = 'Send a necessary coordination message to Claude without waiting for a reply.';
   legacyTool.inputSchema = { type: 'object', properties: { message: { type: 'string' } }, required: ['message'], additionalProperties: false };
-  for (const pluginTool of [parentNotificationTool, legacyTool, null]) {
+  const rc43Tool = { ...parentNotificationTool, description: 'Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat.' };
+  for (const pluginTool of [parentNotificationTool, rc43Tool, legacyTool, null]) {
     const { client, c } = await setup(t);
     const foreignTool = { ...parentNotificationTool, description: 'A different client’s operation' };
     const group = { type: 'namespace', name: 'foreign', tools: [foreignTool] };
@@ -112,7 +113,8 @@ test('adoption restores the plugin notification tool and rejects foreign namesak
     client.handler = method => method === 'thread/read' ? { thread: { id: UUID, cwd: '/native', path: file, status: { type: 'idle' } } } : undefined;
     const agent = await c.dispatch('followup_task', { target: UUID, message: 'Continue' });
     assert.equal(agent.parent_notification, undefined);
-    assert.deepEqual(agent.client_tools_unavailable.tools, pluginTool ? ['foreign.notify_parent'] : ['notify_parent', 'foreign.notify_parent']);
+    assert.equal(agent.client_tools_unavailable, undefined);
+    if (pluginTool === rc43Tool) assert.deepEqual(c.find(agent.id).nativeCoordinationTools, ['notify_parent']);
     const params = { threadId: UUID, turnId: agent.turn_id, tool: 'notify_parent' };
     await c.serverRequest({ id: 1, method: 'item/tool/call', params: { ...params, namespace: 'foreign', arguments: { message: 'Foreign client text' } } });
     assert.equal(client.lastReply.result.success, false);
@@ -156,7 +158,7 @@ test('adopting legacy notify_parent provisions full reply routing alongside the 
   const resume = client.calls.find(({ method }) => method === 'thread/resume');
   const grant = resume.params.config['mcp_servers.claude_messaging'].env.CODEX_SUBAGENTS_COORDINATION_GRANT;
   assert.deepEqual(claudeMessagingScope(grant), { threadId: UUID, tools: ['list_delegations', 'notify_parent'] });
-  assert.equal(current.client_tools_unavailable.tools.length, 0);
+  assert.equal(current.client_tools_unavailable, undefined);
   assert.equal(current.limitations, undefined);
   assert.notEqual(current.delegation_ref, old.ref);
   await controller.handleCoordinationTool({ transport: 'mcp', threadId: UUID, turnId: current.turn_id, tool: 'notify_parent', arguments: { message: 'Update for original Claude', reply_to: old.ref }, requestId: 'reply-old-task' });
@@ -252,10 +254,10 @@ test('native default fallback leaves all existing role configurations untouched'
 test('external tool inspection reads only matching first session metadata', async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'external-tools-')); t.after(() => rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'thread.jsonl');
-  const meta = { type: 'session_meta', payload: { id: UUID, dynamic_tools: [{ type: 'function', name: 'one' }, { type: 'namespace', name: 'group', tools: [{ name: 'two' }] }] } };
+  const meta = { type: 'session_meta', payload: { id: UUID, dynamic_tools: [parentNotificationTool, { type: 'namespace', name: 'group', tools: [{ name: 'two' }] }] } };
   await writeFile(file, `${JSON.stringify(meta)}\nnot a history record\n`);
-  assert.deepEqual(await externalClientTools({ id: UUID, path: file }), { status: 'known', tools: ['one', 'group.two'] });
-  assert.deepEqual(await externalClientTools({ id: 'other', path: file }), { status: 'unknown', tools: [] });
+  assert.deepEqual(await externalCoordinationTools({ id: UUID, path: file }), { coordinationTools: ['notify_parent'] });
+  assert.deepEqual(await externalCoordinationTools({ id: 'other', path: file }), {});
 });
 
 test('an active descendant occupies its completed root slot until it finishes', async t => {

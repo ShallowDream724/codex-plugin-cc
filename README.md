@@ -4,7 +4,7 @@
 
 仓库：[ShallowDream724/codex-plugin-cc](https://github.com/ShallowDream724/codex-plugin-cc)。本插件的开发、文档与安装入口统一使用默认 **main** 分支。
 
-当前开发版本为 **0.2.0-rc.43**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
+当前开发版本为 **0.2.0-rc.44**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
 
 ## 安装条件
 
@@ -65,7 +65,7 @@ claude plugin marketplace update codex-subagents
 claude plugin update codex-subagents@codex-subagents
 ```
 
-从 GitHub 市场安装的用户可以在 `/plugin` → **Marketplaces** → **codex-subagents** 开启自动更新。Claude Code 检测并安装新版后会提示运行 `/reload-plugins`。也可重启 Claude Code，继续原对话。已停止的任务需手动续接。[Claude Code 插件更新说明](https://code.claude.com/docs/en/plugins/install#keep-plugins-updated)
+Claude Code 对第三方市场默认关闭自动更新。通过 GitHub 安装的用户可在 `/plugin` → **Marketplaces** → **codex-subagents** 开启。Claude Code 会在会话启动后检查更新，安装新版后提示运行 `/reload-plugins`。也可重启 Claude Code，继续原对话。已停止的任务需手动续接。[Claude Code 插件更新说明](https://code.claude.com/docs/en/plugins/install#keep-plugins-updated)
 
 ## 上下文范围
 
@@ -127,7 +127,9 @@ Codex 必须得到 Claude 的答复才能继续时，应调用原生 `request_us
 
 Claude 通过 `spawn_agent`、`followup_task` 或 `send_message` 交付的任务或指示，会在 Codex 收到时附上本线程内的委派引用（如 `D1`）。在 Codex 中调用 `notify_parent` 时，`message` 是正文，`reply_to` 可指定本线程中先前的委派。省略时使用当前 Claude 任务。从侧栏发起的独立轮次可用 `list_delegations` 查找目标，再显式指定 `reply_to`。列表按新到旧返回 `ref`、`summary` 和 `created_at_ms`，可用 `cursor` 和 `limit` 翻页。
 
-`notify_parent` 默认排队，等收件方当前轮结束。时间敏感的消息可用 `delivery: "steer"` 在 Claude 下一次能处理消息时插话。跨会话排队时，插件在出队前检查对方是否仍忙。Claude 若恰在检查之后开启新轮，消息可能在新轮中出现。凭返回的 `message_id` 可查询投递状态。侧栏「最终回复」只控制用户这一轮的最终答复是否自动转交。[字段和回执](docs/CLAUDE_COPY_REVIEW.md#codex-coordination)
+`notify_parent` 默认排队，等收件方当前轮结束。时间敏感的消息可用 `delivery: "steer"` 在 Claude 下一次能处理消息时插话。跨会话排队时，插件在出队前检查对方是否仍忙。Claude 若恰在检查之后开启新轮，消息可能在新轮中出现。侧栏「最终回复」只控制用户这一轮的最终答复是否自动转交。
+
+跨会话回信附带原委派名、编号和完整的 `thread_id`。Claude 可以直接用这个 ID 续接对应线程。收到 `queued` 时请勿重发，确需确认时再凭 `message_id` 查询。`sent` 表示宿主已接收，无法据此判断 Claude 是否已读。[字段和回执](docs/CLAUDE_COPY_REVIEW.md#codex-coordination)
 
 等待覆盖整个会话。代理事件按 `agent_id` 判断归属，暂停全部则产生一条会话级事件。同一时刻只保留一批待交付事件，并发等待立即告知已有等待者。事件进入 Claude 的实际历史后才持久确认；正常重启只扫描一次当前窗口补确认，不反复读取长上下文。取消、拒收或无法确认时保留事件，后续仍用原 `seq` 交付，不重新执行任务。
 
@@ -202,7 +204,7 @@ rc.22 不再注册可能被 `cc-plugin-sec-default` 跳过的 `classic.PostToolB
 
 任务已完成时，原 Claude 会话的插件桥接进程可能仍持有线程写入权。另一 Claude 会话用原始线程 ID 续接时，插件会请求处于空闲状态的原桥接进程正常退出，再恢复同一 Codex 线程。若原会话还有活动任务或待投递消息，请等它处理完再重试。用户暂停的代理需在原会话恢复。Codex App 等外部客户端持有的线程需由原客户端释放。续接受阻时保留原历史，不会另建线程或自动重发任务。同一桥接进程已加载的线程可直接继续下一轮。
 
-续接旧对话时，插件会在恢复该线程时通过线程级 `claude_messaging` MCP 补齐缺少的 `notify_parent`、`list_delegations`。原客户端专属动态工具仍需在原客户端使用，接入结果会说明已识别的限制。侧栏里的「最终回复」在所有线程都可用，只控制本轮成功结束时的自动转交。你在侧栏输入的正文和中间过程只出现在 Codex 对话里。
+续接旧对话时，插件会在恢复该线程时通过线程级 `claude_messaging` MCP 补齐缺少的 `notify_parent`、`list_delegations`。原客户端专属动态工具仍需在原客户端使用。Claude 派发的任务实际遇到这类工具不可用时，插件才向 Claude 提示。侧栏里的「最终回复」在所有线程都可用，只控制本轮成功结束时的自动转交。你在侧栏输入的正文和中间过程只出现在 Codex 对话里。
 
 Claude 正在派发或接手的任务会自动回报，勾选框保持灰色勾选。任务中断后，你从侧栏继续时默认勾选；平时自己开一轮则默认不勾选。你发起的这轮进行中，可以更改勾选并再发一条补充。补充成功送达同一轮后，新选择生效。取消分享时，旧的 Claude 任务仍保留待续。
 
