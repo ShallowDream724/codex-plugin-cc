@@ -67,14 +67,26 @@ function compatible(probed, signature) {
 
 const restartRequired = message => Object.assign(new Error(message), { code: 'helper_restart_required' });
 
-async function retireIdleBroker(probed, signature, { directory, deadline, pollMs }) {
-  if (probed.health.protocol !== signature.protocol || !probed.health.capabilities?.includes('idle_shutdown')) {
+// A busy helper may be waiting for the very receipt which would otherwise
+// queue behind its upgrade. Only reads and delivery of existing work can use
+// that connection. New work and user actions still require an exact build.
+const continuityOperations = new Set(['ui_list', 'ui_revision', 'ui_history', 'ui_detail', 'list_agents',
+  'observe', 'wait', 'confirm', 'release', 'relay_finish']);
+const supportsHandoff = (probed, signature) => probed?.health.protocol === signature.protocol &&
+  probed.health.capabilities?.includes('idle_shutdown');
+const canContinue = (probed, signature, operation) => continuityOperations.has(operation) &&
+  probed?.health.ready === true && supportsHandoff(probed, signature);
+
+async function retireIdleBroker(probed, signature, { directory, deadline, pollMs, operation }) {
+  if (!supportsHandoff(probed, signature)) {
     throw restartRequired('This session has an older helper that cannot safely upgrade itself. Let its active tasks finish, then shut down the session helper and retry.');
   }
   let stopped = false;
   while (performance.now() < deadline) {
     if (!stopped) {
       const result = await call(probed.endpoint, { operation: 'idle_shutdown' });
+      if (result.stopped === false && (result.reason === 'active' || result.reason === 'busy') &&
+          canContinue(probed, signature, operation)) return probed.endpoint;
       if (result.reason === 'active') throw restartRequired('This session helper is running active tasks. Let them finish, then retry to upgrade the helper automatically.');
       if (!result.stopped && result.reason !== 'busy') throw restartRequired('The session helper refused an idle upgrade. Let its active tasks finish, then shut down the session helper and retry.');
       stopped = result.stopped;
@@ -92,7 +104,7 @@ async function retireIdleBroker(probed, signature, { directory, deadline, pollMs
   throw restartRequired('The session helper is still busy or shutting down. Retry after its work finishes.');
 }
 
-export async function ensureBroker(owner, cwd, { directory = ownerDirectory(owner), signature, spawnHelper, timeoutMs = 40000, pollMs = 150 } = {}) {
+export async function ensureBroker(owner, cwd, { directory = ownerDirectory(owner), signature, operation, spawnHelper, timeoutMs = 40000, pollMs = 150 } = {}) {
   signature ||= await runtimeSignature();
   await ensureDirectory(directory);
   const endpointPath = join(directory, 'endpoint.json');
@@ -111,7 +123,8 @@ export async function ensureBroker(owner, cwd, { directory = ownerDirectory(owne
         const rechecked = compatible(probed, signature);
         if (rechecked) return rechecked;
         if (probed && (probed.health.protocol !== signature.protocol || probed.health.version !== signature.version || probed.health.build !== signature.build)) {
-          await retireIdleBroker(probed, signature, { directory, deadline, pollMs });
+          const serving = await retireIdleBroker(probed, signature, { directory, deadline, pollMs, operation });
+          if (serving) return serving;
         }
         // A closing helper can stop answering before deleting its endpoint.
         // Never launch into its still-owned service slot in that gap.
@@ -136,8 +149,12 @@ export async function ensureBroker(owner, cwd, { directory = ownerDirectory(owne
         }
         break;
       }
-      const endpoint = compatible(await probe(endpointPath), signature);
+      const probed = await probe(endpointPath);
+      const endpoint = compatible(probed, signature);
       if (endpoint) return endpoint;
+      // Another caller may hold the starter lock while awaiting idle_shutdown.
+      // Sealed helpers advertise ready:false and reject racing requests.
+      if (canContinue(probed, signature, operation)) return probed.endpoint;
       await sleep(pollMs);
     }
     throw new Error('Codex bridge did not start. Check that Node and Codex CLI are available.');
@@ -289,7 +306,8 @@ export async function main(argv = process.argv.slice(2)) {
     return { error: { code: 'copy_source_unavailable', message: 'The session helper is unavailable for reading the full content.' } };
   }
   if (body.operation === 'ui_interrupt_all' && !endpoint) return { error: { code: 'helper_restart_required', message: 'The running session helper is incompatible; agent status is unconfirmed.' } };
-  endpoint ||= await ensureBroker(body.owner, body.cwd || process.cwd());
+  const connect = () => ensureBroker(body.owner, body.cwd || process.cwd(), { operation: body.operation });
+  endpoint ||= await connect();
   try {
     const timeout = body.operation === 'wait' ? 35000 : 150000;
     let result;
@@ -298,7 +316,7 @@ export async function main(argv = process.argv.slice(2)) {
       if ((error.code ?? error.cause?.code) !== 'ECONNREFUSED') throw error;
     }
     if ((!result || result.error?.code === 'helper_restarting') && !['shutdown', 'observe', 'release', 'confirm'].includes(body.operation)) {
-      endpoint = await ensureBroker(body.owner, body.cwd || process.cwd());
+      endpoint = await connect();
       result = await call(endpoint, body, timeout);
     }
     if (!result) return { offline: true, events: [] };

@@ -253,6 +253,40 @@ test('parallel callers upgrade an idle helper only after its endpoint and servic
   assert.notEqual(endpoints[0].token, old.endpoint.token);
 });
 
+test('reload can read the directory and drain a prior build before upgrading, including behind a waiting writer', async t => {
+  const directory = await temporary(t), controller = new FixtureController();
+  for (let i = 0; i < 11; i++) controller.agents.set(String(i), { id: String(i), status: 'completed' });
+  let pending = [123, 124, 125].map(seq => ({ seq, agent_id: '0', kind: 'message', delivery_mode: 'queue', message: String(seq) }));
+  controller.hasQueuedEvents = () => pending.length > 0;
+  controller.eventsAfter = () => pending;
+  controller.ackSequences = async seqs => { pending = pending.filter(e => !seqs.includes(e.seq)); };
+  controller.dispatch = async op => { assert.equal(op, 'list_agents'); return { agents: [...controller.agents.values()] }; };
+  const old = await serve('fixture', { directory, clientFactory: () => new FixtureClient(), controllerFactory: () => controller,
+    signature: { protocol: 2, version: 'old', build: 'previous' } });
+  let replacement, holder;
+  t.after(async () => { await holder?.release(); await old.shutdown(); await replacement?.shutdown(); });
+  const connect = operation => ensureBroker('fixture', process.cwd(), { directory, operation, pollMs: 5, timeoutMs: 1500, spawnHelper: async () => {
+    assert.equal(pending.length, 0);
+    replacement = await serve('fixture', { directory, clientFactory: () => new FixtureClient(), controllerFactory: () => new FixtureController() });
+  } });
+  const request = async (operation, args) => call(await connect(operation), { operation, args });
+  assert.equal((await request('ui_list')).agents.length, 11);
+  assert.equal(pending.length, 3, 'the directory does not claim or acknowledge notes');
+  assert.deepEqual((await request('observe', { deliver: true, include_queued: false })).events, []);
+  holder = await acquireOwnedLock(join(directory, 'starting'));
+  assert.ok(holder);
+  const note = await request('observe', { deliver: true, include_queued: true });
+  assert.deepEqual(note.events.map(e => e.seq), [123, 124, 125]);
+  assert.equal((await request('ui_list')).agents.length, 11);
+  assert.equal(pending.length, 3);
+  assert.deepEqual((await request('confirm', { observations: [{ delivery_id: note.delivery_id, events: note.events }] })).confirmed, [note.delivery_id]);
+  assert.equal(pending.length, 0);
+  assert.equal(controller.closed, false);
+  await holder.release(); holder = null;
+  assert.notEqual((await connect('ui_list')).token, old.endpoint.token);
+  assert.equal(controller.closed, true);
+});
+
 test('same-protocol upgrade refuses active work even when no agent status exposes it', async t => {
   const directory = await temporary(t), controller = new FixtureController();
   controller.hasActiveWork = () => true;
@@ -260,8 +294,13 @@ test('same-protocol upgrade refuses active work even when no agent status expose
     signature: { protocol: 2, version: 'old', build: 'old-build' } });
   let launches = 0;
   try {
-    await assert.rejects(ensureBroker('fixture', process.cwd(), { directory, spawnHelper: () => { launches++; } }),
-      { code: 'helper_restart_required', message: /active tasks/ });
+    for (const operation of ['ui_list', 'ui_history', 'ui_revision', 'observe', 'wait', 'release', 'relay_finish']) {
+      assert.equal((await ensureBroker('fixture', process.cwd(), { directory, operation })).token, helper.endpoint.token);
+    }
+    for (const operation of [undefined, 'spawn_agent', 'followup_task', 'ui_send', 'ui_interrupt', 'answer_agent']) {
+      await assert.rejects(ensureBroker('fixture', process.cwd(), { directory, operation, spawnHelper: () => { launches++; } }),
+        { code: 'helper_restart_required', message: /active tasks/ });
+    }
     assert.equal(launches, 0);
     assert.equal(controller.closed, false);
     assert.equal(helper.ready(), true);
@@ -280,7 +319,7 @@ test('an idle legacy protocol-2 helper requires manual shutdown without attempti
   t.after(() => { legacy.closeAllConnections(); legacy.close(); });
   await writeJson(join(directory, 'endpoint.json'), { port: legacy.address().port, token: 'legacy' });
   let launched = false;
-  await assert.rejects(ensureBroker('fixture', process.cwd(), { directory, spawnHelper: () => { launched = true; } }),
+  await assert.rejects(ensureBroker('fixture', process.cwd(), { directory, operation: 'ui_list', spawnHelper: () => { launched = true; } }),
     { code: 'helper_restart_required', message: /cannot safely upgrade itself/ });
   assert.equal(launched, false);
   assert.ok(operations.length > 0);

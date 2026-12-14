@@ -193,6 +193,11 @@ test('directory has empty/error recovery and unchanged refresh does not repaint'
   assert.equal(h.writes.length, count);
   h.fixture.list = () => ({ offline: true }); await h.timers[0].fn();
   assert.ok(nodes(await h.draw()).some(n => n.props.key === 'directory_retry'));
+  h.fixture.list = () => ({ error: { code: 'helper_restart_required', message: 'Could not switch builds.' } });
+  await h.timers[0].fn();
+  const failed = nodes(await h.draw());
+  assert.match(failed.find(n => n.props.key === 'directory_error_text').props.children[0], /旧版 Codex 后台/);
+  assert.equal(failed.some(n => n.props.key?.startsWith('directory_empty')), false);
   h.fixture.list = null; h.fixture.agents = [{ agent_id: 'recovered', status: 'completed' }];
   await h.press('directory_retry');
   assert.ok(nodes(await h.draw()).some(n => n.props.key === 'directory_open_recovered'));

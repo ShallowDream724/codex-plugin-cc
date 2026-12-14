@@ -134,8 +134,8 @@ export function renderAgentDirectory(ui, { agents = [], now = Date.now(), column
     children.push(Box({ key: 'directory_stop_all_controls', flexDirection: 'column', gap: 'sm', minWidth: 0, children: controls }));
   }
   if (loading && !model.open.length && !model.completedTotal) children.push(caption('directory_loading', '正在读取代理'));
-  if (error) children.push(Box({ key: 'directory_error', flexDirection: 'row', gap: 'sm', children: [caption('directory_error_text', '读取代理失败', { dimColor: true }), Button({ key: 'directory_retry', plain: true, label: '重试', onPress: onRetry })] }));
-  if (!loading || model.open.length || model.completedTotal) {
+  if (error) children.push(Box({ key: 'directory_error', flexDirection: 'column', gap: 'sm', children: [caption('directory_error_text', error, { dimColor: true }), Button({ key: 'directory_retry', plain: true, label: '重试', onPress: onRetry })] }));
+  if ((!loading && !error) || model.open.length || model.completedTotal) {
     children.push(group('open', '已开启', model.openTotal, model.open, model.openOffset, model.hasPrevOpen, model.hasMoreOpen));
     children.push(group('completed', '完成', model.completedTotal, model.completed, model.completedOffset, model.hasPrev, model.hasMore));
     if (!model.open.length && !model.completedTotal && !error) children.push(caption('directory_empty', '暂无子代理', { dimColor: true }));

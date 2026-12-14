@@ -1715,13 +1715,21 @@ async function chooseAttachments($, id, source = 'file') {
   function startPanePolling($) {
     if (!state.timer) state.timer = $.clock.every(1000, () => (state.view === 'directory' ? refreshDirectory($) : poll($)).catch(() => {}));
   }
+  function directoryFailure(result) {
+    const code = result.error?.code;
+    if (code === 'helper_restart_required' || code === 'bridge_version_mismatch') {
+      return '旧版 Codex 后台暂时无法切换。请重试，仍失败可重启 Claude。若有任务在运行，请先等它结束。';
+    }
+    if (result.offline || code === 'helper_restarting') return '暂时连不上 Codex 后台，正在自动重试。';
+    return result.error ? failureText(result) : 'Codex 后台未返回代理列表，正在自动重试。';
+  }
   async function refreshDirectory($) {
     if (!directoryOpen() || directory.request || stoppingAll) return;
     const request = { generation: state.generation }; directory.request = request;
     try {
       const result = await bridge($, 'ui_list', {});
       if (directory.request !== request || !state.opened || state.view !== 'directory' || request.generation !== state.generation) return;
-      if (result.error || result.offline || !Array.isArray(result.agents)) throw new Error(failureText(result));
+      if (result.error || result.offline || !Array.isArray(result.agents)) throw new Error(directoryFailure(result));
       const before = JSON.stringify(state.agents);
       const dirty = directory.loading || directory.error || directory.minute !== Math.floor(Date.now() / 60000);
       directory.loading = false; directory.error = ''; directory.minute = Math.floor(Date.now() / 60000);
