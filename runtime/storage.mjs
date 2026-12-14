@@ -33,27 +33,29 @@ export function processAlive(pid) {
   catch (error) { return error.code !== 'ESRCH'; }
 }
 
-const removeEmpty = path => rmdir(path).catch(error => {
-  if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
-});
-
-async function readLockEntries(path, readEntries) {
+// While a Windows directory is pending deletion, both scandir and rmdir
+// can report EPERM. Retry the directory operation, never the owner's unlink.
+async function lockDirectoryOp(path, operation) {
   for (let attempt = 0; ; attempt++) {
-    try { return await readEntries(path); }
+    try { return await operation(path); }
     catch (error) {
       if (error.code === 'ENOENT') return null;
-      // Windows can deny scandir while another process finishes deleting the lock.
       if (error.code !== 'EPERM' || attempt >= 3) throw error;
       await sleep(25 * (2 ** attempt));
     }
   }
 }
 
+const removeEmpty = (path, removeDirectory = rmdir) => lockDirectoryOp(path, removeDirectory).catch(error => {
+  // Another contender may already have published its populated directory.
+  if (!['ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+});
+
 /** Publish a populated directory atomically: there is never an ownerless lock.
  * Release/recovery removes only the exact owner's entry, then an empty directory.
  * A concurrent recovery cannot unlink a replacement owner's entry.
  */
-export async function acquireOwnedLock(path, { pid = process.pid, isAlive = processAlive, readEntries = readdir } = {}) {
+export async function acquireOwnedLock(path, { pid = process.pid, isAlive = processAlive, readEntries = readdir, removeDirectory = rmdir } = {}) {
   const token = randomUUID();
   const name = `${pid}-${token}.json`;
   const candidate = `${path}.${token}.candidate`;
@@ -68,20 +70,20 @@ export async function acquireOwnedLock(path, { pid = process.pid, isAlive = proc
           if (released) return;
           released = true;
           await unlink(join(path, name)).catch(error => { if (error.code !== 'ENOENT') throw error; });
-          await removeEmpty(path);
+          await removeEmpty(path, removeDirectory);
         } };
       } catch (error) {
         if (!['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
       }
-      const entries = await readLockEntries(path, readEntries);
+      const entries = await lockDirectoryOp(path, readEntries);
       if (entries === null) continue;
-      if (entries.length === 0) { await removeEmpty(path); continue; }
+      if (entries.length === 0) { await removeEmpty(path, removeDirectory); continue; }
       if (entries.length !== 1) return null;
       const match = /^(\d+)-[a-f0-9-]+\.json$/.exec(entries[0]);
       if (!match || isAlive(Number(match[1]))) return null;
       // Never use mtime: a suspended but live helper retains its ownership.
       await unlink(join(path, entries[0])).catch(error => { if (error.code !== 'ENOENT') throw error; });
-      await removeEmpty(path);
+      await removeEmpty(path, removeDirectory);
     }
     return null;
   } finally {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,6 +59,45 @@ test('a contender retries a denied directory scan while the starting lock is rel
   assert.ok(next);
   assert.notEqual(next.token, owner.token);
   await next.release();
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test('a contender tolerates a pending rmdir after seeing an empty starting lock', async t => {
+  const directory = await temporary(t), path = join(directory, 'starting');
+  const owner = await acquireOwnedLock(path);
+  let pending = true;
+  const next = await acquireOwnedLock(path, {
+    readEntries: async () => { await owner.release(); return []; },
+    removeDirectory: async dir => {
+      if (pending) {
+        pending = false;
+        throw Object.assign(new Error('Lock deletion pending'), { code: 'EPERM' });
+      }
+      return rmdir(dir);
+    },
+  });
+  assert.ok(next);
+  assert.equal(pending, false);
+  await next.release();
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test('a delayed directory removal preserves a new lock owner and reports persistent denial', async t => {
+  const directory = await temporary(t), path = join(directory, 'service');
+  const denied = Object.assign(new Error('Access denied'), { code: 'EPERM' });
+  let replacement;
+  const owner = await acquireOwnedLock(path, { removeDirectory: async dir => {
+    if (replacement) return rmdir(dir);
+    await rmdir(dir);
+    replacement = await acquireOwnedLock(dir, { removeDirectory: async () => { throw denied; } });
+    throw denied;
+  } });
+  await owner.release();
+  assert.deepEqual(await readdir(path), [`${replacement.pid}-${replacement.token}.json`]);
+  await assert.rejects(replacement.release(), error => error === denied);
+  const recovered = await acquireOwnedLock(path);
+  assert.ok(recovered);
+  await recovered.release();
   assert.deepEqual(await readdir(directory), []);
 });
 
