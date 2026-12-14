@@ -142,7 +142,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 
 ## 从 Codex 发消息
 
-直接接入 Claude 的 Codex 可以使用以下两个工具，普通代理与默认只读探子均支持。新线程使用原生动态工具。旧线程恢复时通过 `mcp__claude_messaging__notify_parent` 或 `mcp__claude_messaging__list_delegations` 补齐。线程原有的旧版 `notify_parent` 签名只接收 `message`，需要显式选择委派或交付方式时，使用插件 MCP 提供的完整版本。
+以下两个工具由 Codex 在接入 Claude 的原生线程中调用，普通代理与默认只读探子均支持。Claude 通过 `followup_task` 指定原生线程并在任务正文中交代需要回复的会话。新线程使用原生动态工具。旧线程恢复时通过 `mcp__claude_messaging__notify_parent` 或 `mcp__claude_messaging__list_delegations` 补齐。线程原有的旧版 `notify_parent` 签名只接收 `message`，需要显式选择委派或交付方式时，使用插件 MCP 提供的完整版本。
 
 ### `notify_parent`
 
@@ -974,11 +974,13 @@ Codex 已在此线程接收了使用 `gpt-6.2-sol` 的轮次 `019a6d28-51fe-7c59
 
 > 无法接管原生线程 `4f937aa0-f132-4a60-8a1a-32c37cee2b74`：原生线程状态为 `active`。无法接管正在活动或状态尚未确认的外部线程。请在 Codex 中检查该线程，确认其状态后重试。
 
-**已登记，恢复订阅时发现原写入者，因此未发任务**（`runtime/agents.mjs:763`、`runtime/appserver-client.mjs:26`–`:27`）。两个标识都写在 `message`，工具结果没有额外的 `agent_id`、`thread_id` 结构字段。
+**已登记，原写入者未能让渡，因此未发任务**（`runtime/agents.mjs` 的 `resumeThread`）。此类预检拒绝返回 `code` 和 `reason` 为 `thread_writer_conflict`，以及 `agent_id`、`thread_id`、`model_turn_started: false`。确认同插件的原桥接进程空闲并正常退出时，插件在原线程继续。
 
-> Thread 4f937aa0-f132-4a60-8a1a-32c37cee2b74 is registered as agent e320b483-3c6d-41e0-abec-55f111df66d5. App-server thread/resume failed (RPC -32600). This thread already has an active native writer. Continue through its owning Codex connection, or release the thread there before retrying. Inspect the thread in Codex or retry using this agent ID; do not create replacement work.
-
-> 线程 `4f937aa0-f132-4a60-8a1a-32c37cee2b74` 已登记为代理 `e320b483-3c6d-41e0-abec-55f111df66d5`。App-server 的 `thread/resume` 调用失败（RPC `-32600`）。此线程仍由一个原生连接写入。请使用占用它的 Codex 连接继续，或先在该连接中释放线程再重试。请在 Codex 中检查线程，或使用此代理 ID 重试，避免另建任务。
+| 触发 | 英文 | 中文 |
+| --- | --- | --- |
+| 原会话有活动工作或待交付消息 | `No task was sent. The other Claude session still has active work or pending delivery. Retry this same agent after it finishes.` | 本次未发送任务。原 Claude 会话仍有活动工作或待投递消息。处理完后请重试同一个代理。 |
+| 原会话中的代理被用户暂停 | `No task was sent. The user paused this agent. Resume it in the original Claude chat first.` | 本次未发送任务。用户暂停了此代理。请先在原 Claude 会话中恢复。 |
+| 外部客户端占用或无法确认释放 | `No task was sent. The current Codex writer could not be released. Continue in its original client or release the thread there before retrying.` | 本次未发送任务。无法释放当前 Codex 线程的写入权。请在原客户端继续，或在那里释放后重试。 |
 
 ## 暂停、发送、应答和关闭
 

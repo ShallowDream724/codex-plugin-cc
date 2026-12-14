@@ -64,7 +64,7 @@ const configWithEffort = (config, effort) => nonempty(effort) ? { ...config, mod
 
 /** Owns directly-created Codex threads; never forwards nested agents or tool traces. */
 export class AgentController extends EventEmitter {
-  constructor({ client, statePath, settings, owner, delegations, sendClaudeMessage, getClaudeMessageStatus, nativeRoleResolver = resolveNativeDefault, pauseConfirmationMs = USER_PAUSE_CONFIRMATION_MS } = {}) {
+  constructor({ client, statePath, settings, owner, delegations, writers, sendClaudeMessage, getClaudeMessageStatus, nativeRoleResolver = resolveNativeDefault, pauseConfirmationMs = USER_PAUSE_CONFIRMATION_MS } = {}) {
     super();
     if (!client) throw new TypeError('client is required.');
     this.client = client;
@@ -72,6 +72,7 @@ export class AgentController extends EventEmitter {
     this.settings = loadSettings(settings);
     this.owner = owner;
     this.delegations = delegations;
+    this.writers = writers;
     this.sendClaudeMessage = sendClaudeMessage;
     this.getClaudeMessageStatus = getClaudeMessageStatus;
     this.guidance = loadGuidance();
@@ -297,13 +298,46 @@ export class AgentController extends EventEmitter {
     return Promise.race([this.client.request(method, params, { timeoutMs }), this.closedPromise.then(() => { throw new Error('App-server connection closed.'); })]);
   }
 
-  async resumeThread(a, { effort = a.effort, ...overrides } = {}) {
+  async writerBlocker(threadId) {
+    const a = this.threads.get(threadId);
+    if (!a?.loaded && !this.retiredThreads.has(threadId)) return 'external';
+    if (a?.userPaused || this.pausedThreads.has(threadId)) return 'paused';
+    if (this.hasActiveWork() || this.unlinkedTurns.size || this.stopAllInProgress || this.pauseOperations.size) return 'active';
+    // thread/unsubscribe can leave the writer alive well after the last
+    // subscription is gone. The broker also checks all other work at shutdown.
+    const { thread } = await this.rpc('thread/read', { threadId, includeTurns: false }, 1000);
+    if (thread?.id !== threadId || thread.status?.type !== 'idle') return 'active';
+    if (a?.userPaused || this.pausedThreads.has(threadId)) return 'paused';
+    if (a) {
+      if (a.removing) return 'busy';
+      try { this.canClose(a); } catch { return 'active'; }
+    }
+    return null;
+  }
+
+  async resumeThread(a, { effort = a.effort, handoff = false, ...overrides } = {}) {
     let config = configWithEffort(roleConfig(a.role), a.effortPinned ? effort : undefined);
     const tools = parentNotificationTools.map(tool => tool.name).filter(name => !a.nativeCoordinationTools?.includes(name));
     const fallback = this.owner && this.delegations && tools.length;
     if (fallback) config = await withClaudeMessaging(config, { owner: this.owner, threadId: a.threadId, tools, cwd: a.cwd });
     const params = { threadId: a.threadId, excludeTurns: true, ...permissionParams(this.settings), ...overrides, ...(config ? { config } : {}) };
-    let response = await this.rpc('thread/resume', params);
+    let response;
+    try {
+      response = await this.rpc('thread/resume', params);
+    } catch (error) {
+      if (!handoff || error.reason !== 'thread_writer_conflict' || !this.writers) throw error;
+      const reason = await this.writers.request(a.threadId).catch(() => 'external');
+      if (reason !== 'released') {
+        const detail = reason === 'paused' ? 'The user paused this agent. Resume it in the original Claude chat first.'
+          : reason === 'active' || reason === 'busy' ? 'The other Claude session still has active work or pending delivery. Retry this same agent after it finishes.'
+          : 'The current Codex writer could not be released. Continue in its original client or release the thread there before retrying.';
+        throw preflightFailure(Object.assign(new Error('No task was sent. ' + detail, { cause: error }),
+          { reason: error.reason, code: error.reason, agent_id: a.id, thread_id: a.threadId, model_turn_started: false }));
+      }
+      if (a.userPaused || a.removing) throw preflightFailure(new Error('The agent was paused or closed before handoff.'));
+      response = await this.rpc('thread/resume', params);
+    }
+    if (response?.thread?.id === a.threadId) await this.writers?.remember(a.threadId).catch(() => {});
     if (fallback && ['idle', 'notLoaded'].includes(response?.thread?.status?.type)) {
       const hasTools = async () => {
         const { data } = await this.rpc('mcpServerStatus/list', { threadId: a.threadId, serverName: claudeMessagingServer, detail: 'toolsAndAuthOnly' });
@@ -581,6 +615,7 @@ export class AgentController extends EventEmitter {
       this.threads.set(a.threadId, a);
       this.linkDescendants();
       this.replayEarly(a.threadId);
+      await this.writers?.remember(a.threadId).catch(() => {});
       if (!a.interrupted) catalog = await this.checkSpawnModel({ model: model ?? a.model, provider: a.modelProvider, role, a,
         catalog: a.modelProvider === provider ? catalog : undefined, resolvedModel: a.model });
       if (a.interrupted) {
@@ -994,7 +1029,7 @@ export class AgentController extends EventEmitter {
         if (action?.outcome === result) action.outcome = outcome;
         return outcome;
       } catch (error) {
-        if (['agent_model_unavailable', 'model_catalog_unavailable'].includes(error.code)) throw error;
+        if (['agent_model_unavailable', 'model_catalog_unavailable', 'thread_writer_conflict'].includes(error.code)) throw error;
         const failure = new Error(`Thread ${id} is registered as agent ${a.id}. ${error.message} Inspect the thread in Codex or retry using this agent ID; do not create replacement work.`, { cause: error });
         if (error[ACTION_PREFLIGHT_FAILURE]) preflightFailure(failure);
         if (action?.outcome === error) {
@@ -1110,7 +1145,7 @@ export class AgentController extends EventEmitter {
       if (!a.loaded) {
         let response;
         try {
-          response = await this.resumeThread(a, { effort: plan.effort,
+          response = await this.resumeThread(a, { effort: plan.effort, handoff: true,
             ...(plan.model ? { model: plan.model } : {}), ...(a.modelProvider ? { modelProvider: a.modelProvider } : {}) });
         } catch (error) {
           if (followup && plan.model && providerModelUnavailable(error)) {
@@ -1118,7 +1153,7 @@ export class AgentController extends EventEmitter {
             await this.persist();
             throw unavailable;
           }
-          if (!plan.replacement) throw error;
+          if (!plan.replacement || error.reason === 'thread_writer_conflict') throw error;
           throw new Error(`Codex could not resume thread ${a.threadId} with replacement model ${plan.model}. No turn was requested. Inspect the same thread in Codex and retry the recovery target once the thread is available.`, { cause: error });
         }
         if (nonempty(response?.thread?.id) && response.thread.id !== a.threadId) throw new Error(`Codex returned a different thread while resuming thread ${a.threadId}. No task was sent. Verify the original thread in Codex before retrying.`);

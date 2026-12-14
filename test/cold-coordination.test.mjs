@@ -187,11 +187,12 @@ async function exerciseColdCoordination(t) {
   assert.deepEqual(await resultFor('cold-turn', 'delivered'), { receipt: localSent, replay: localSent });
   assert.deepEqual((await a.wait('cold-finished', 4000)).events.map(event => event.kind), ['completed']);
 
-  // Let Claude B take the thread after A's native writer has been released.
-  await unload(ownerA, replacement);
+  // Keep A's idle native writer alive until B actually requests the thread.
+  assert.equal((await endpoint(ownerA)).token, replacement.token);
   await a.emit('turn.start', { turnId: 'claude-a-peer' });
   const b = await mockClaude(ownerB, cwd, plugin, env, received);
   const peer = await b.tool('followup_task', { target: threadLink, message: peerTask, tool_use_id: 'peer-b' });
+  assert.equal(await endpoint(ownerA), null);
   assert.equal(peer.thread_id, threadId);
   assert.ok(peer.delegation_ref);
   assert.notEqual(peer.delegation_ref, cold.delegation_ref);
@@ -218,6 +219,7 @@ async function exerciseColdCoordination(t) {
   assert.deepEqual(requests.filter(frame => frame.method === 'turn/start').map(({ threadId: target, turnId }) => [target, turnId]),
     [[threadId, 'warm-turn'], [threadId, 'cold-turn'], [threadId, 'peer-turn']]);
   const resumes = requests.filter(frame => frame.method === 'thread/resume');
+  assert.equal(requests.filter(frame => frame.method === 'writer-conflict').length, 1);
   assert.deepEqual(resumes.map(({ threadId: target }) => target), [threadId, threadId, threadId]);
   assert.equal(new Set(resumes.map(frame => frame.pid)).size, 3);
   assert.deepEqual((await readJson(join(cwd, 'turns.json'))).map(turn => turn.id), ['legacy-turn', 'warm-turn', 'cold-turn', 'peer-turn']);
@@ -316,6 +318,12 @@ async function runFakeCodex() {
         break;
       case 'thread/resume':
         assert.equal(params.threadId, threadId);
+        if (existsSync(join(cwd, 'cold-turn-delivered.json')) &&
+            await readJson(join(ownerDirectory('claude-a'), 'endpoint.json'), null)) {
+          log('writer-conflict', { threadId });
+          send({ id: frame.id, error: { code: -32600, message: `thread ${threadId} already has an active writer` } });
+          break;
+        }
         log(frame.method, { threadId: params.threadId });
         mcp = await startMcp(params.config?.['mcp_servers.claude_messaging']);
         loaded = true;

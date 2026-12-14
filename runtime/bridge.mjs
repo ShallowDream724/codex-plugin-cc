@@ -15,6 +15,7 @@ import { DelegationStore } from './delegations.mjs';
 import { ClaudeRelayStore, hasQueuedClaudeRelays } from './claude-relay.mjs';
 import { createClaudeRouting, recordClaudePresence } from './claude-routing.mjs';
 import { verifyClaudeMessagingGrant } from './claude-messaging.mjs';
+import { writerHandoff } from './writer-handoff.mjs';
 import { loadSettings } from './settings.mjs';
 import { ownerDirectory, ensureDirectory, readJson, writeJson, acquireOwnedLock } from './storage.mjs';
 import { postLoopbackJson } from './loopback-http.mjs';
@@ -214,7 +215,7 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
     const notes = await DiskReceipts.open(join(directory, 'coordination-receipts'));
     const routing = createClaudeRouting({ owner, base, delegations, relay, receipts: notes, controller: () => controller });
     controller = controllerFactory ? controllerFactory(client) : new AgentController({ client, statePath: join(directory, 'agents.json'), owner, delegations,
-      sendClaudeMessage: routing.send, getClaudeMessageStatus: routing.status });
+      sendClaudeMessage: routing.send, getClaudeMessageStatus: routing.status, writers: writerHandoff(directory, call) });
     controller.on('controllerError', error => {
       void writeJson(join(directory, 'startup-error.json'), { at: Date.now(), message: `Agent state could not be saved: ${error.message}` })
         .finally(() => shutdown()).catch(() => exit(1));

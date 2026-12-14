@@ -606,14 +606,18 @@ test('private turn scope survives restart and legacy pending sends migrate by ex
 });
 
 test('legacy active turns labeled user remain usable by explicit parent followup', async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'codex-legacy-owner-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'codex-legacy-owner-'));
   const statePath = path.join(dir, 'state.json');
   await writeFile(statePath, JSON.stringify({ version: 1, pendingEvents: [], agents: [{ id: 'legacy', threadId: 'thread-1', turnId: 'turn-1', turnOrigin: 'user', status: 'running' }] }));
   const client = new MockClient();
   client.handler = method => method === 'thread/read' || method === 'thread/resume' ? { thread: { status: { type: 'active' } } }
     : method === 'thread/turns/list' ? { data: [{ id: 'turn-1', status: 'inProgress' }] } : undefined;
   const controller = new AgentController({ client, statePath, nativeRoleResolver: async () => undefined });
-  await controller.init(); t.after(() => controller.close());
+  t.after(async () => {
+    await controller.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await controller.init();
   assert.equal(controller.hasParentWork(), false);
   await controller.dispatch('followup_task', { target: 'legacy', message: 'Continue parent work' });
   assert.equal(controller.hasParentWork(), true);
@@ -1224,6 +1228,52 @@ test('spawn uses user sandbox defaults, injects snapshot once, queues mailbox, a
   assert.equal(client.calls.filter((c) => c.method === 'thread/inject_items').length, 2);
   assert.equal(client.calls.filter((c) => c.method === 'thread/resume').length, 0);
   assert.equal(client.calls.at(-1).params.input[0].text, '[Message from Claude]\n\nsecond task');
+});
+
+test('writer handoff checks the original agent, pending approvals, descendants and native status', async t => {
+  const { client, controller, spawn } = await setup(t);
+  const agent = await spawn(), id = agent.thread_id;
+  assert.equal(await controller.writerBlocker('unrelated'), 'external');
+  assert.equal(await controller.writerBlocker(id), 'active');
+  client.complete(id, agent.turn_id);
+  const a = controller.find(id);
+  a.pending.push({ id: 'approval' });
+  assert.equal(await controller.writerBlocker(id), 'active');
+  a.pending.length = 0;
+  client.note('thread/started', { thread: { id: 'child', parentThreadId: id } });
+  client.note('turn/started', { threadId: 'child', turn: { id: 'working' } });
+  assert.equal(await controller.writerBlocker(id), 'active');
+  client.complete('child', 'working');
+  client.handler = method => method === 'thread/read' ? { thread: { id, status: { type: 'active' } } } : undefined;
+  assert.equal(await controller.writerBlocker(id), 'active');
+  client.handler = method => method === 'thread/read' ? { thread: { id, status: { type: 'idle' } } } : undefined;
+  assert.equal(await controller.writerBlocker(id), null);
+  a.userPaused = true;
+  assert.equal(await controller.writerBlocker(id), 'paused');
+  assert.equal(client.calls.some(c => c.method === 'turn/interrupt'), false);
+});
+
+test('only a confirmed peer release retries resume, and the task starts just once', async t => {
+  let outcome = 'active';
+  const writers = { remember: async () => {}, request: async () => outcome };
+  const { client, controller, spawn } = await setup(t, { writers });
+  const original = await spawn();
+  client.complete();
+  controller.find(original.id).loaded = false;
+  let attempts = 0;
+  client.handler = (method, params) => {
+    if (method !== 'thread/resume') return;
+    if (++attempts <= 2) throw Object.assign(new Error('writer conflict'), { reason: 'thread_writer_conflict' });
+    return { thread: { id: params.threadId, status: { type: 'idle' } } };
+  };
+  const task = { target: original.id, message: 'continue' };
+  await assert.rejects(controller.dispatch('followup_task', task), { code: 'thread_writer_conflict', model_turn_started: false });
+  assert.equal(attempts, 1);
+  outcome = 'released';
+  const resumed = await controller.dispatch('followup_task', task);
+  assert.equal(resumed.thread_id, original.thread_id);
+  assert.equal(attempts, 3);
+  assert.equal(client.calls.filter(c => c.method === 'turn/start').length, 2);
 });
 
 test('a restored old agent resumes once and runs repeated tasks on its existing native thread', async t => {

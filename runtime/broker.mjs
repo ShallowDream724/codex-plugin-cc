@@ -82,6 +82,10 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
     }
     if (operation === 'idle_shutdown') return stopIfIdle();
     if (stopping) throw Object.assign(new Error('The idle session helper is restarting. Retry the request.'), { code: 'helper_restarting' });
+    if (operation === 'yield_writer') {
+      const reason = await controller.writerBlocker(args.threadId);
+      return reason ? { stopped: false, reason } : stopIfIdle();
+    }
     if (operation === 'child_coordination') {
       const threadId = await verifyCoordinationGrant(args.grant, args.tool);
       return controller.handleCoordinationTool({ threadId, turnId: args.turnId, tool: args.tool, arguments: args.arguments, requestId, transport: 'mcp' });
