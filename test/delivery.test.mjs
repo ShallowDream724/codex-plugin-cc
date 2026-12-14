@@ -257,7 +257,7 @@ test('merged note receipts require the exact retained final across release, rest
   assert.deepEqual((await reopened.claim(idle)).events, []);
 });
 
-test('an ineligible queued note keeps its own idle delivery after a matching final is retained by a wait', async () => {
+test('a wait acknowledges an identical queued note with the retained final and never replays it at idle', async () => {
   const c = controller(0), retained = [];
   c.events = [
     { seq: 1, kind: 'message', agent_id: 'a', turn_id: 't', message: 'Report saved.', delivery_mode: 'queue', coordination_id: 'queued-note' },
@@ -266,12 +266,10 @@ test('an ineligible queued note keeps its own idle delivery after a matching fin
   const store = new DeliveryStore({ controller: c, onRetained: id => retained.push(id) });
   const waiting = await store.claim({ channel: 'wait' });
   assert.deepEqual(waiting.events.map(event => event.seq), [2]);
-  await store.confirm({ observations: [{ delivery_id: waiting.delivery_id, events: waiting.events }] });
   assert.deepEqual(retained, []);
-  const idle = await store.claim({ channel: 'prompt', includeQueued: true });
-  assert.deepEqual(idle.events.map(event => event.seq), [1]);
-  await store.confirm({ observations: [{ delivery_id: idle.delivery_id, events: idle.events }] });
+  await store.confirm({ observations: [{ delivery_id: waiting.delivery_id, events: waiting.events }] });
   assert.deepEqual(retained, ['queued-note']);
+  assert.deepEqual((await store.claim({ channel: 'prompt', includeQueued: true })).events, []);
 });
 
 test('a note and its matching final on different pages retain independent deliveries', async () => {

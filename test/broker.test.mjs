@@ -62,6 +62,53 @@ test('explicit wait can take a batch while the automatic observer is collecting'
   assert.deepEqual((await observing).body.events, []);
 });
 
+test('an explicit wait collects queued notes before the final, with no later idle replay', async t => {
+  const { controller, post } = await setup(t);
+  for (const message of ['first', 'second', 'third', 'fourth']) {
+    controller.events.push({ seq: controller.nextSeq++, kind: 'message', agent_id: 'a', message, delivery_mode: 'queue' });
+  }
+  const busy = await post({ operation: 'observe', args: { deliver: true, include_queued: false } });
+  assert.deepEqual(busy.body.events, []);
+  controller.publish();
+  controller.status = 'completed';
+  const { body } = await post({ operation: 'wait', args: { timeout_ms: 0 } });
+  assert.deepEqual(body.events.map(e => e.message ?? e.kind), ['first', 'second', 'third', 'fourth', 'completed']);
+  const idle = { operation: 'observe', args: { deliver: true, include_queued: true } };
+  assert.deepEqual((await post(idle)).body.events, [], 'the outstanding tool delivery owns the batch');
+  await post({ operation: 'confirm', args: { observations: [{ delivery_id: body.delivery_id, events: body.events }] } });
+  assert.deepEqual((await post(idle)).body.events, []);
+  assert.deepEqual(controller.events, []);
+});
+
+test('a queued note wakes a waiting Claude before completion and survives a released result', async t => {
+  const { controller, post } = await setup(t, { waitTimeoutMs: 1500 });
+  const listening = Promise.withResolvers(), dispatch = controller.dispatch.bind(controller);
+  controller.dispatch = (...args) => { listening.resolve(); return dispatch(...args); };
+  const waiting = post({ operation: 'wait' });
+  await listening.promise;
+  const note = { seq: 1, kind: 'message', agent_id: 'a', message: 'A decision is ready.' };
+  controller.events.push({ ...note, delivery_mode: 'queue', coordination_id: 'note' });
+  controller.emit('event');
+  const { body } = await waiting;
+  assert.deepEqual(body.events, [note]);
+  assert.deepEqual(controller.acks, []);
+  await post({ operation: 'release', args: { delivery_id: body.delivery_id } });
+  const retry = (await post({ operation: 'observe', args: { deliver: true, include_queued: true } })).body;
+  assert.deepEqual(retry.events, [note]);
+  await post({ operation: 'confirm', args: { delivery_ids: [retry.delivery_id] } });
+  assert.deepEqual(controller.acks, [[1]]);
+});
+
+test('a queued message arriving between an empty claim and the idle check is still returned', async t => {
+  const { controller, post } = await setup(t);
+  controller.hasParentWork = () => {
+    if (!controller.events.length) controller.events.push({ seq: 1, kind: 'message', agent_id: 'a', delivery_mode: 'queue', message: 'late' });
+    return false;
+  };
+  const { body } = await post({ operation: 'wait', args: { timeout_ms: 0 } });
+  assert.equal(body.events[0]?.message, 'late');
+});
+
 test('wait returns queryable private-agent status without awaiting its private work', async t => {
   const { post, controller } = await setup(t);
   controller.hasParentWork = () => false;

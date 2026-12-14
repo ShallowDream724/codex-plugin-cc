@@ -154,7 +154,7 @@ Claude Code 会在会话启动时注册这 9 个工具，由宿主的 ToolSearch
 |---|---|---|---|
 | `message` | 必填，非空字符串 | — | 要发送的正文。 |
 | `reply_to` | 可选，委派引用 | Delegation reference from the current task or list_delegations. Omit for the current Claude task or this agent’s connected Claude chat. | 使用当前任务或 `list_delegations` 返回的引用。发给当前委派方或该代理连接的 Claude 会话时可省略。 |
-| `delivery` | 可选，`steer` 或 `queue` | Use steer for time-sensitive coordination or queue for delivery after the current Claude turn. | 时间敏感的消息用 `steer` 尽早发给 Claude。默认 `queue`，等收件方当前轮结束后交付。 |
+| `delivery` | 可选，`steer` 或 `queue` | Use steer for time-sensitive coordination. Queue (default) waits until Claude is idle or explicitly waits for Codex in this chat. Other chats receive queued messages when idle. | 时间敏感的消息用 `steer`。默认 `queue`，等当前 Claude 会话空闲或主动等待 Codex 时交付。其他会话在空闲时接收排队消息。 |
 
 例如在侧栏开启的私人轮次中，先调用 `list_delegations` 确认目标，再用 `{"message":"The export check passed.","reply_to":"D1","delivery":"queue"}` 向相应的 Claude 会话发送正文。任务处理可在工具返回后继续。普通代理如需等 Claude 回答，使用原生 `request_user_input`。
 
@@ -384,7 +384,7 @@ Claude Code 可发现的技能名为 `codex-delegation`。使用 `/codex-subagen
 
 ### `wait_agent`
 
-下面是一次正常等待收到的完整批次。正文是 Codex 的最终回答样例。`notify_parent` 中的 `queue` 消息等 Claude 轮后自动交付，`steer` 消息可随等待结果返回。
+下面是一次正常等待收到的完整批次。正文是 Codex 的最终回答样例。同会话的 `queue` 和 `steer` 消息都能随等待结果返回。尚未领取的排队消息在 Claude 空闲时自动交付。
 
 ```json
 {"events":[{"seq":17,"agent_id":"6264227e-386f-4c8c-b3f9-0d830d022b46","name":"export-review","kind":"completed","result":"The Windows export passed."}],"delivery_id":"6f5b99ed-6dad-4e61-9a5a-c6c0f8cb5dcc","more":false}

@@ -4,7 +4,7 @@
 
 仓库：[ShallowDream724/codex-plugin-cc](https://github.com/ShallowDream724/codex-plugin-cc)。本插件的开发、文档与安装入口统一使用默认 **main** 分支。
 
-当前开发版本为 **0.2.0-rc.48**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
+当前开发版本为 **0.2.0-rc.49**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
 
 ## 安装条件
 
@@ -127,7 +127,9 @@ Codex 必须得到 Claude 的答复才能继续时，应调用原生 `request_us
 
 Claude 通过 `spawn_agent`、`followup_task` 或 `send_message` 交付的任务或指示，会在 Codex 收到时附上本线程内的委派引用（如 `D1`）。在 Codex 中调用 `notify_parent` 时，`message` 是正文，`reply_to` 可指定本线程中先前的委派。省略时使用当前 Claude 任务。从侧栏发起的独立轮次可用 `list_delegations` 查找目标，再显式指定 `reply_to`。列表按新到旧返回 `ref`、`summary` 和 `created_at_ms`，可用 `cursor` 和 `limit` 翻页。
 
-`notify_parent` 默认排队，等收件方当前轮结束。时间敏感的消息可用 `delivery: "steer"` 在 Claude 下一次能处理消息时插话。跨会话排队时，插件在出队前检查对方是否仍忙。Claude 若恰在检查之后开启新轮，消息可能在新轮中出现。侧栏「最终回复」只控制用户这一轮的最终答复是否自动转交。
+`notify_parent` 默认使用 `queue`。当前 Claude 会话主动调用 `wait_agent` 时会一起收到已排队的消息。等待期间发来的消息也能直接通过该工具返回。Claude 在做其他工作时，消息留到下次主动等待或本轮正常结束后交付。时间敏感的消息可用 `delivery: "steer"` 在 Claude 下一次能处理消息时插话。
+
+发往其他 Claude 会话的排队消息仍等收件方空闲后转发。插件在出队前检查对方是否仍忙。Claude 若恰在检查之后开启新轮，消息可能在新轮中出现。侧栏「最终回复」只控制用户这一轮的最终答复是否自动转交。
 
 跨会话回信附带原委派名、编号和完整的 `thread_id`。Claude 可以直接用这个 ID 续接对应线程。收到 `queued` 时请勿重发，确需确认时再凭 `message_id` 查询。`sent` 表示宿主已接收，无法据此判断 Claude 是否已读。[字段和回执](docs/CLAUDE_COPY_REVIEW.md#codex-coordination)
 

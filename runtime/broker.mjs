@@ -152,9 +152,9 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
             const active = controller.hasParentWork ? controller.hasParentWork() : controller.hasActiveWork ? controller.hasActiveWork()
               : listed.agents?.some(agent => activeStatuses.has(agent.status) || agent.pending_requests?.length);
             if (!batch.busy && !active) {
-              // A completion may enter the journal while an empty claim is
-              // saving its lease. Claim it before reporting the tree idle.
-              if (controller.eventsAfter(0).some(event => event.delivery_mode !== 'queue')) continue;
+              // A note or completion can arrive while the empty claim is
+              // saving its lease. The explicit wait can collect either.
+              if (controller.eventsAfter(0).length) continue;
               const anyActive = controller.hasActiveWork ? controller.hasActiveWork() : !!listed.agents?.some(agent => activeStatuses.has(agent.status) || agent.pending_requests?.length);
               return { idle: !anyActive, parent_idle: true, active: anyActive, events: [], agents: listed.agents || [] };
             }

@@ -103,8 +103,10 @@ test('adoption restores the plugin notification tool and rejects foreign namesak
   const { type, ...legacyTool } = parentNotificationTool;
   legacyTool.description = 'Send a necessary coordination message to Claude without waiting for a reply.';
   legacyTool.inputSchema = { type: 'object', properties: { message: { type: 'string' } }, required: ['message'], additionalProperties: false };
-  const rc43Tool = { ...parentNotificationTool, description: 'Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat.' };
-  for (const pluginTool of [parentNotificationTool, rc43Tool, legacyTool, null]) {
+  const rc48Tool = structuredClone(parentNotificationTool);
+  rc48Tool.inputSchema.properties.delivery.description = 'Use steer for time-sensitive coordination or queue for delivery after the current Claude turn.';
+  const rc43Tool = { ...rc48Tool, description: 'Send an explicit message to the Claude chat that delegated the task. Share only content intended for that chat.' };
+  for (const pluginTool of [parentNotificationTool, rc48Tool, rc43Tool, legacyTool, null]) {
     const { client, c } = await setup(t);
     const foreignTool = { ...parentNotificationTool, description: 'A different client’s operation' };
     const group = { type: 'namespace', name: 'foreign', tools: [foreignTool] };
@@ -114,7 +116,7 @@ test('adoption restores the plugin notification tool and rejects foreign namesak
     const agent = await c.dispatch('followup_task', { target: UUID, message: 'Continue' });
     assert.equal(agent.parent_notification, undefined);
     assert.equal(agent.client_tools_unavailable, undefined);
-    if (pluginTool === rc43Tool) assert.deepEqual(c.find(agent.id).nativeCoordinationTools, ['notify_parent']);
+    if (pluginTool === rc43Tool || pluginTool === rc48Tool) assert.deepEqual(c.find(agent.id).nativeCoordinationTools, ['notify_parent']);
     const params = { threadId: UUID, turnId: agent.turn_id, tool: 'notify_parent' };
     await c.serverRequest({ id: 1, method: 'item/tool/call', params: { ...params, namespace: 'foreign', arguments: { message: 'Foreign client text' } } });
     assert.equal(client.lastReply.result.success, false);

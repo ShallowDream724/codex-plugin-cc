@@ -361,8 +361,8 @@ test('a wait result is confirmed before the same boundary observes again', async
   assert.deepEqual(h.prompts, []);
 });
 
-test('a queued Codex message stays out of a busy Claude turn including its wait result', async () => {
-  const pending = { ...event(12), kind: 'message', delivery: 'queue', message: 'queued for the next turn' };
+test('a queued note arriving after a wait result stays out of busy automatic observations', async () => {
+  const pending = { ...event(12), kind: 'message', message: 'queued after the wait' };
   let offered = false;
   const h = await setup(body => {
     if (body.operation === 'wait') return { events: [event()], delivery_id: 'wait' };

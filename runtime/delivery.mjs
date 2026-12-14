@@ -109,7 +109,9 @@ export class DeliveryStore extends EventEmitter {
         const leased = new Set(record?.sequences);
         if (events.some(event => leased.has(event.seq))) return { busy: true };
       }
-      if (!includeQueued) events = events.filter(event => event.delivery_mode !== 'queue');
+      // Explicit waits collect the session inbox. Only unsolicited delivery
+      // needs an idle Claude turn before it may include queued notes.
+      if (channel !== 'wait' && !includeQueued) events = events.filter(event => event.delivery_mode !== 'queue');
       // Page whole events, never truncate their content or drop an unconfirmed result.
       let page = wholeEventBatch(events);
       if (this.controller.enrichModelFailureEvent && page.some(needsModelDiagnostics)) {

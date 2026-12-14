@@ -14,8 +14,16 @@ export const parentNotificationTool = {
   inputSchema: { ...legacySchema, properties: {
     message: { type: 'string' },
     reply_to: { type: 'string', description: 'Delegation reference from the current task or list_delegations. Omit for the current Claude task or this agent’s connected Claude chat.' },
-    delivery: { type: 'string', enum: ['steer', 'queue'], description: 'Use steer for time-sensitive coordination or queue for delivery after the current Claude turn.' },
+    delivery: { type: 'string', enum: ['steer', 'queue'], description: 'Use steer for time-sensitive coordination. Queue (default) waits until Claude is idle or explicitly waits for Codex in this chat. Other chats receive queued messages when idle.' },
   } },
+};
+// Codex persists the exact parameter descriptions on existing threads.
+const previousNotificationSchema = {
+  ...parentNotificationTool.inputSchema,
+  properties: {
+    ...parentNotificationTool.inputSchema.properties,
+    delivery: { ...parentNotificationTool.inputSchema.properties.delivery, description: 'Use steer for time-sensitive coordination or queue for delivery after the current Claude turn.' },
+  },
 };
 export const listDelegationsTool = {
   type: 'function',
@@ -41,7 +49,8 @@ export function coordinationSpec(tool) {
   if ((tool.type !== 'function' && tool.type !== undefined) || tool.namespace != null) return;
   return parentNotificationTools.find(spec => tool.name === spec.name &&
     (tool.description === spec.description || spec === parentNotificationTool && tool.description === routedDescription) &&
-    isDeepStrictEqual(tool.inputSchema, spec.inputSchema))?.name;
+    (isDeepStrictEqual(tool.inputSchema, spec.inputSchema) ||
+      spec === parentNotificationTool && isDeepStrictEqual(tool.inputSchema, previousNotificationSchema)))?.name;
 }
 
 export function isParentNotificationSpec(tool) {

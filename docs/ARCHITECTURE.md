@@ -70,7 +70,9 @@ Claude 将选中的目标和原任务交给 `followup_task`，普通续接和恢
 
 `runtime/delegations.mjs` 按原生 Codex 线程持久化 `D1`、`D2` 等委派引用，并关联原 Claude 会话。`spawn_agent`、`followup_task`（包括接入和运行中指导）及 `send_message` 给原任务文本附加引用，侧栏展示时剥离该标记。动作按请求标识预留引用，提交给同一个原生线程后根据原生接受信号登记，已登记的引用才可用于查询和路由。重启后，结果不明的指令依靠对应轮次的原生输入证据确认。委派列表只返回引用、任务摘要和创建时间，使用本线程中的引用向前分页。新开的私人用户轮不覆盖历史委派引用。
 
-显式 `notify_parent` 可根据当前任务或指定的历史委派找到收件方。收件方仍是当前 Claude 会话时，消息继续使用事件队列：`queue` 等主轮结束后由 `prompt.submit` 提交，`steer` 可由 `wait_agent` 领取，或在 `turn.step` 响应产生工具调用后、`session.append{door:'tool-result'}` 保留工具结果后，以公开 `session.append` 追加 user-role 注记。观察周期为 10 秒，主轮正常结束也触发检查。工具结果路径先确认属于本插件 `wait_agent` 的已保留事件，再尝试领取其他事件。两个入口都捕获原主轮 ID，异步返回后核对当前轮和取消信号。
+显式 `notify_parent` 根据当前任务或指定的历史委派找到收件方。发给当前 Claude 会话的 `queue` 和 `steer` 都能由 `wait_agent` 领取。工具按队列顺序返回已有事件，等待期间新到的消息会唤醒同一次调用。返回空闲前再检查一次队列，覆盖领取与查询状态之间到达的消息。
+
+自动投递仍在主轮空闲时才允许领取 `queue`，通过 `prompt.submit` 提交。忙碌时只有 `steer` 等允许轮内交付的事件可在 `turn.step` 响应产生工具调用后、`session.append{door:'tool-result'}` 保留工具结果后，以公开 `session.append` 追加 user-role 注记。观察周期为 10 秒，主轮正常结束也触发检查。工具结果路径先确认属于本插件 `wait_agent` 的已保留事件，再尝试领取其他事件。两个入口都捕获原主轮 ID，异步返回后核对当前轮和取消信号。
 
 指定其他 Claude 会话的引用时，`runtime/claude-routing.mjs` 解析收件方，`runtime/claude-relay.mjs` 持久化消息，`hooks/relay.js` 通过宿主 `session.send` 发送。委派时记录原代理名，跨会话消息入队时保存该名称，显示时最多 48 个字符。缺少名称时显示线程 ID 前 8 位。正文前另附完整线程 ID 和委派编号。名称只参与展示，沿用原消息去重规则。
 

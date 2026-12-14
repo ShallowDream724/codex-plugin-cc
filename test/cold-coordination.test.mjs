@@ -23,6 +23,7 @@ const warmTask = 'Warm the existing Codex thread.';
 const coldTask = 'Report back on the resumed Codex thread.';
 const peerTask = 'Reply to the earlier delegation from Claude A.';
 const localNote = 'A queued note from the cold follow-up.';
+const laterNote = 'A new note after the explicit wait.';
 const peerNote = 'A reply to the earlier Claude A delegation.';
 
 async function eventually(probe, description, timeout = 6000) {
@@ -166,25 +167,27 @@ async function exerciseColdCoordination(t) {
 
   const busy = await call(replacement, { operation: 'observe', args: { deliver: true, include_queued: false } });
   assert.deepEqual(busy.events, []);
-  const waiting = a.wait('busy-wait', 1200);
-  await eventually(async () => (await call(replacement, { operation: 'observe' })).waiting, 'Claude did not enter its wait.');
-  await a.observe();
-  assert.deepEqual(a.prompts, []);
-  assert.deepEqual(await waiting, { timed_out: true, workersContinue: true });
+  const waiting = await a.wait('busy-wait', 1200);
+  assert.deepEqual(waiting.events.map(({ kind, message }) => ({ kind, message })), [{ kind: 'message', message: localNote }]);
   assert.deepEqual(a.prompts, []);
 
-  await a.emit('turn.complete', { turnId: 'claude-a-cold', reason: 'answer' });
-  const prompt = await eventually(() => a.prompts[0], 'The queued note was not submitted when Claude became idle.');
-  assert.ok(prompt.startsWith(EVENT_PREFIX));
-  const message = { role: 'user', content: prompt };
-  const notes = messageDeliveries(message, { prompt: true }).flatMap(batch => batch.events);
-  assert.deepEqual(notes.map(event => ({ kind: event.kind, message: event.message })), [{ kind: 'message', message: localNote }]);
-  await a.retain('prompt', message);
-  await a.observe();
-  assert.deepEqual(a.prompts, [prompt]);
   await signalFixture('cold-turn', 'status');
   const localSent = { message_id: local.first.message_id, status: 'sent' };
   assert.deepEqual(await resultFor('cold-turn', 'delivered'), { receipt: localSent, replay: localSent });
+  const later = await resultFor('cold-turn', 'later');
+  assert.equal(later.status, 'queued');
+  await a.observe();
+  assert.deepEqual(a.prompts, []);
+  await a.emit('turn.complete', { turnId: 'claude-a-cold', reason: 'answer' });
+  const prompt = await eventually(() => a.prompts[0], 'The later note was not submitted when Claude became idle.');
+  assert.ok(prompt.startsWith(EVENT_PREFIX));
+  const message = { role: 'user', content: prompt };
+  const notes = messageDeliveries(message, { prompt: true }).flatMap(batch => batch.events);
+  assert.deepEqual(notes.map(event => event.message), [laterNote], 'the retained wait result cannot reappear in the idle prompt');
+  await a.retain('prompt', message);
+  await a.observe();
+  assert.deepEqual(a.prompts, [prompt]);
+  await signalFixture('cold-turn', 'finish');
   assert.deepEqual((await a.wait('cold-finished', 4000)).events.map(event => event.kind), ['completed']);
 
   // Keep A's idle native writer alive until B actually requests the thread.
@@ -294,6 +297,11 @@ async function runFakeCodex() {
       return receipt.status === 'sent' ? receipt : false;
     }, `The broker did not confirm delivery for ${turnId}.`, 4000);
     await writeJson(join(cwd, `${turnId}-delivered.json`), { receipt: delivered, replay: await notify() });
+    if (turnId === 'cold-turn') {
+      const later = await mcp.call(turnId, 'next-notification', 'notify_parent', { message: laterNote });
+      await writeJson(join(cwd, 'cold-turn-later.json'), later);
+      await eventually(() => existsSync(join(cwd, 'cold-turn-finish.json')), 'The later note was not retained.', 12000);
+    }
     await complete(turnId);
   }
 
