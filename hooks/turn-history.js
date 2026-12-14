@@ -58,7 +58,7 @@ function openingInput(items, meta) {
   return first?.turn_input !== 'steer' ? first : undefined;
 }
 
-export function turnTimeline(entries, turns, isOpen, pages) {
+export function turnTimeline(entries, turns, isOpen, pages, readTurns) {
   // Apply native wait ordering after hydration, before placing the turn header.
   entries = orderWaits(pages?.size ? entries.map(entry => {
     if (entry.type !== 'turnProcessRef' || !isOpen(entry.turn_id)) return entry;
@@ -95,7 +95,7 @@ export function turnTimeline(entries, turns, isOpen, pages) {
     const process = item => item !== opener && item !== final && item !== legacyReply;
     const firstProcess = items.find(process);
     if (opener) out.push(opener);
-    if (firstProcess || Number.isFinite(meta.duration_ms)) {
+    if (!readTurns?.has(entry.turn_id) && (firstProcess || Number.isFinite(meta.duration_ms))) {
       out.push({ type: 'turnSummary', id: '@turn-summary', turn_id: entry.turn_id, duration_ms: meta.duration_ms, status: meta.status,
         open, hasProcess: !!firstProcess,
         firstPage: firstProcess?.locator && !pages?.get(firstProcess.pageKey)?.records ? firstProcess : undefined });

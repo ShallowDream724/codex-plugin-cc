@@ -830,6 +830,8 @@ test('desktop renews end placement as live content changes and only while the re
   assert.equal(countEnd(), ++placements);
   await h.tick(); await h.waitNavigation();
   assert.equal(countEnd(), placements, 'an unchanged poll does not place the viewport again');
+  await publish('text grew within one native row', 154);
+  assert.equal(countEnd(), placements, 'a confirmed native landing needs no extra write');
 
   contentRows = 130;
   await h.nativeMove(0);
@@ -859,6 +861,102 @@ test('desktop renews end placement as live content changes and only while the re
   assert.deepEqual(tailPosts.slice(-2), [unacknowledged, unacknowledged]);
   assert.equal(h.offset, 200, 'the next real update retries the same pending placement');
   assert.equal(countEnd(), placements + 1);
+});
+
+test('a lost final paint and an accepted but ignored end move recover without another revision', async t => {
+  let revision = 1, rows = 90, drop = false, ignore = false;
+  const h = await setup({
+    bodyColumns: 82, nativeContentRows: () => rows,
+    revision: ({ revision: seen }) => ({ revision, ...(seen !== revision ? { entries: [entry(revision)] } : {}) }),
+    acceptSurfacePost(data) {
+      if (drop && data.action === 'tail') { drop = false; return false; }
+      return true;
+    },
+    commitScroll(args) {
+      if (ignore && args.to === 'end') { ignore = false; return { ignored: true }; }
+      return {};
+    },
+  });
+  t.after(h.close);
+  const writes = endWrites(h.samples).length;
+  drop = ignore = true;
+  rows = 122; revision++;
+  await h.tick();
+  await waitFor(() => h.offset === 112);
+  await h.waitNavigation();
+  assert.equal(endWrites(h.samples).length, writes + 2);
+  drop = true; rows = 150; revision++;
+  await h.tick(); await waitFor(() => !drop);
+  await h.nativeMove(-1);
+  await pause(700);
+  assert.equal(h.offset, 111, 'a stale paint retry cannot reclaim the viewport');
+});
+
+test('following survives a pause and a new Claude turn with no item delta, but not a short upward read', async t => {
+  let rows = 90, status = 'running', turn = 't';
+  const h = await setup({
+    bodyColumns: 82, nativeContentRows: () => rows,
+    revision: ({ revision }) => ({ revision: 1, agent: { status, turn_id: turn }, ...(!revision ? { entries: [entry(1)] } : {}) }),
+  });
+  t.after(h.close);
+  status = 'completed'; rows = 100;
+  await h.tick(); await h.waitNavigation();
+  assert.equal(h.offset, 90);
+  turn = 'next'; status = 'running'; rows = 130;
+  await h.tick(); await h.waitNavigation();
+  assert.equal(h.offset, 120);
+  const writes = endWrites(h.samples).length;
+  await h.nativeMove(-2); await h.nativeMove(1);
+  status = 'completed'; rows = 150;
+  await h.tick(); await h.waitNavigation();
+  assert.equal(h.offset, 119, 'one row of rebound is not a return to the footer');
+  assert.equal(endWrites(h.samples).length, writes);
+});
+
+test('a turn finishing under the reader stays intact until the reader returns to the real end', async t => {
+  let result = { revision: 1, entries: Array.from({ length: 28 }, (_, i) => entry(i)), turns: [{ id: 't', status: 'running' }] };
+  let rows = 100;
+  const h = await setup({ bodyColumns: 82, nativeContentRows: () => rows, revision: () => result });
+  t.after(h.close);
+  await h.nativeMove(-29);
+  const before = messages(h);
+  rows = 125;
+  result = { revision: 2, entries: [{ ...entry(28), message: { is_final: true, phase: 'final_answer' } }],
+    turns: [{ id: 't', status: 'completed', duration_ms: 55000, final_item_id: 'm28' }] };
+  await h.tick(); await waitFor(() => hasMessage(h, 'message-28'));
+  assert.deepEqual(messages(h).slice(0, before.length), before);
+  assert.equal(h.offset, 61);
+  assert.ok(!h.painted.some(node => node.props.key === 'turn_process_a:t'));
+  result = { revision: 3, entries: [{ ...entry(29), turn_id: 'new' }] };
+  await h.tick(); await waitFor(() => hasMessage(h, 'message-29'));
+  assert.equal(h.offset, 61);
+  await h.nativeMove(1000); await h.waitNavigation();
+  assert.equal(h.offset, 115);
+  assert.ok(h.painted.some(node => node.props.key === 'turn_process_a:t'));
+  assert.deepEqual(messages(h), ['message-28', 'message-29']);
+  rows = 141;
+  result = { revision: 4, entries: [{ ...entry(30), turn_id: 'new' }] };
+  await h.tick(); await h.waitNavigation();
+  assert.equal(h.offset, 131);
+});
+
+test('opening a live tool holds the reader and closing it at the newest footer resumes following', async t => {
+  const tool = { id: 'cmd', turn_id: 't', type: 'commandExecution', data: { command: 'echo hello', aggregatedOutput: 'hello' } };
+  let revision = 1, rows = 90;
+  const h = await setup({ bodyColumns: 82, nativeContentRows: () => rows,
+    revision: () => ({ revision, entries: revision === 1 ? [tool] : [entry(revision)] }) });
+  t.after(h.close);
+  await h.press('item_a:t:cmd');
+  const parked = h.offset;
+  revision++; rows = 121;
+  await h.tick(); await h.waitNavigation();
+  assert.equal(h.offset, parked);
+  assert.ok(hasMessage(h, 'message-2'));
+  rows = parked + 10;
+  await h.press('item_a:t:cmd'); await h.waitNavigation();
+  revision++; rows = 140;
+  await h.tick(); await h.waitNavigation();
+  assert.equal(h.offset, 130);
 });
 
 test('an upward move from the measured viewport cancels an in-flight jump to latest', async t => {
@@ -1466,11 +1564,12 @@ test('a measured downstream band exposes live content to ordinary scrolling whil
   version++; await h.tick();
   const sensor = await waitFor(() => h.painted.find(node => node.props.key === 'codex_band_size_a_below'));
   const lower = () => h.painted.find(node => node.props.key === 'codex_history_band_below_a');
-  const measured = lower().props.height + 26;
+  assert.ok(lower().props.minHeight > 0, 'live rows can grow before their height report arrives');
+  const measured = lower().props.minHeight + 26;
   await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
     data: { action: 'history-band-size', key: sensor.props.props.key, rows: measured } }));
   await h.draw();
-  assert.ok(lower().props.height >= measured, 'the measured next page is scrollable without a wheel-triggered expansion');
+  assert.ok(lower().props.minHeight >= measured, 'the measured next page is scrollable without a wheel-triggered expansion');
   const first = nodes(lower()).find(node => node.type === 'Markdown');
   assert.ok(first.props.text.startsWith('new-0 '), 'the next band begins with the immediate chronological neighbour');
   assert.equal(h.offset, offset);
@@ -1481,6 +1580,35 @@ test('a measured downstream band exposes live content to ordinary scrolling whil
     await h.waitNavigation();
   }
   assert.ok(hasMessage(h, 'new-11 '), 'ordinary wheel navigation reaches the last live item');
+});
+
+test('streaming beyond a measured live strip keeps the strip usable and skips distant repaints', async t => {
+  let revision = 1, entries = Array.from({ length: 30 }, (_, i) => entry(i));
+  const h = await setup({ bodyColumns: 72, nativeContentRows: 300,
+    revision: () => ({ revision, entries, agent: { status: 'running', last_activity_at_ms: revision * 1000 } }) });
+  t.after(h.close);
+  await h.nativeMove(-90);
+  const moves = h.scrolls.length;
+  entries = Array.from({ length: 150 }, (_, i) => entry(i + 30));
+  revision++; await h.tick();
+  for (const [name, rows] of [['below', 58], ['prefix', 232]]) {
+    const sensor = await waitFor(() => h.painted.find(node => node.props.key === 'codex_band_size_a_' + name));
+    await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+      data: { action: 'history-band-size', key: sensor.props.props.key, rows } }));
+  }
+  await h.waitNavigation();
+  const before = h.invalidations, last = messages(h).at(-1);
+  for (let i = 180; i < 200; i++) {
+    entries = [entry(i)]; revision++; await h.tick();
+  }
+  assert.equal(h.invalidations, before);
+  assert.equal(h.offset, 200);
+  await h.nativeMove(60);
+  await waitFor(() => h.painted.some(node => node.props.key === 'codex_resident_core_a'));
+  assert.ok(messages(h).includes(last));
+  assert.notEqual(messages(h).at(-1), last);
+  assert.equal(h.scrolls.length, moves);
+  assert.equal(navigations(h), 0);
 });
 
 test('adding a lower band preserves the older rows under a reader in the upper band', async t => {
