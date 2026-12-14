@@ -17,8 +17,11 @@ export default function historySize(props, surface) {
     surface.setState({ key: props.key, rows: 0, extent });
   } else if (rows > 0 && rows < prior.extent && prior.rows !== rows) {
     surface.setState({ key: props.key, rows, extent });
-    if (props.scale) surface.post({ action: 'history-band-part-size', key: props.key, part: props.part, rows: rows / props.scale });
-    else surface.post({ action: props.band ? 'history-band-size' : 'history-size', key: props.key, rows });
+    if (props.scale && props.band) surface.post({ action: 'history-band-size', key: props.key, rows: rows / props.scale });
+    else if (props.scale) surface.post({ action: 'history-band-part-size', key: props.key, part: props.part, rows: rows / props.scale });
+    // Desktop floors the holder to whole cells. A bottom-aligned lane
+    // otherwise loses the top of its first line, even after promotion.
+    else surface.post({ action: props.band ? 'history-band-size' : 'history-size', key: props.key, rows: props.upper ? rows + 1 : rows });
   } else if (prior.extent !== extent) {
     // A holder that fills the sensor may be taller. Wait for the larger
     // sensor to offer headroom before reporting a measurement.

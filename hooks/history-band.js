@@ -42,7 +42,7 @@ export function bandSections(children, cost) {
 
 // Preserve native gaps and the fractional remainder of the bottom-aligned
 // stack. Only off-screen sections are replaced by their measured dimensions.
-export function cropBandSections({ sections, heights, naturalRows, height, visibleRows, alignStart, Box }) {
+export function cropBandSections({ sections, heights, naturalRows, height, visibleRows, visibleFrom = 0, alignStart, Box }) {
   if (!sections.length || sections.length !== heights?.length || heights.some(rows => !(rows > 0 && rows <= maxBandRows)) ||
       !(naturalRows > 0 && naturalRows <= maxBandRows)) return null;
   const total = heights.reduce((sum, rows) => sum + rows, 0);
@@ -51,7 +51,7 @@ export function cropBandSections({ sections, heights, naturalRows, height, visib
   let top = alignStart ? 0 : height - naturalRows;
   return sections.map((section, index) => {
     const rows = heights[index], bottom = top + rows;
-    const visible = bottom >= -2 && top <= visibleRows + 2;
+    const visible = bottom >= visibleFrom - 2 && top <= visibleRows + 2;
     top = bottom + gap;
     return visible ? Box({ height: rows, flexDirection: 'column', rowGap: 1, minWidth: 0, flexShrink: 0, children: section }) :
       Box({ height: rows, flexShrink: 0, children: [] });

@@ -97,9 +97,10 @@ async function setup({ live = [], history = () => ({ entries: [], next_cursor: n
     const e = { origin: { kind: 'person' }, by, offset: at, contentRows: Math.max(20, painted.filter(n => n.type === 'Markdown').length + 10), bodyRows: 10 };
     return host.dispatch('ui.scroll', e);
   };
-  const nativeMove = async delta => {
+  const nativeMove = async (delta, { notify = true } = {}) => {
     const contentRows = rows(painted), next = Math.max(0, Math.min(offset + delta, contentRows - 10));
     if (next === offset) return;
+    if (!notify) { offset = next; return; }
     const event = { origin: { kind: 'person' }, by: next - offset, offset: next, contentRows, bodyRows: 10 };
     offset = (await host.dispatch('ui.scroll', event)).offset;
   };
@@ -156,6 +157,56 @@ test('desktop waits for the painted band revision before placing the measured ro
   assert.equal(expanded.find(node => node.props.key === upper.props.key).props.height, oldRows + delta);
   assert.ok(h.scrolls.slice(count).every(request => request.to.key.startsWith('codex_band_exposure_')));
   assert.equal(settling(h), false);
+});
+
+for (const pendingRows of [0, 6]) test('an older lane grows before the physical top with ' + pendingRows + ' wheel rows awaiting dispatch', async t => {
+  let paused = true;
+  const h = await setup({ live: longEntries(), bodyColumns: 82, nativeContentRows: 610,
+    acceptSurfacePost: data => data.action !== 'expose-band' || !paused });
+  t.after(h.close);
+  await h.nativeMove(160 - h.offset);
+  const tree = await h.draw();
+  const upper = tree.find(n => n.props.key === 'codex_history_band_above_a');
+  const sensor = tree.find(n => n.props.key === 'codex_band_size_a_above');
+  const before = h.scrolls.length;
+  // Desktop reports the floor of the lane height, including when the first
+  // tool row would lose a fraction of a cell to the clip.
+  const reports = [];
+  const surface = { elements: { Box: props => props }, rows: upper.props.height + 42,
+    setState(value) { this.state = value; }, post(data) { reports.push(data); } };
+  historySize(sensor.props.props, surface);
+  historySize(sensor.props.props, surface);
+  assert.equal(reports.length, 1);
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key, data: reports[0] }));
+  assert.equal(h.scrolls.length, before);
+  await h.nativeMove(-50);
+  const exposure = await waitFor(() => h.painted.find(n => n.props.module === './navigation-sync.js')?.props.props.exposure);
+  await h.nativeMove(-8);
+  assert.equal(h.offset, 102);
+  await h.nativeMove(1);
+  if (pendingRows) await h.nativeMove(-pendingRows, { notify: false });
+  paused = false;
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_navigation_sync_a',
+    data: { action: 'expose-band', token: exposure } }));
+  assert.equal(h.offset, 146 - pendingRows, 'the height is compensated at the latest position, including a one-cell rebound');
+  assert.equal(navigations(h), 0);
+  assert.equal(settling(h), false);
+});
+
+test('a sustained reversal cancels an uncommitted upper preload even across several small wheel events', async t => {
+  const h = await setup({ live: longEntries(), bodyColumns: 82, nativeContentRows: 610,
+    acceptSurfacePost: data => data.action !== 'expose-band' });
+  t.after(h.close);
+  await h.nativeMove(160 - h.offset);
+  const sensor = h.painted.find(n => n.props.key === 'codex_band_size_a_above');
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+    data: { action: 'history-band-size', key: sensor.props.props.key, rows: 180 } }));
+  await h.nativeMove(-50);
+  const token = await waitFor(() => h.painted.find(n => n.props.module === './navigation-sync.js')?.props.props.exposure);
+  for (let i = 0; i < 5; i++) await h.nativeMove(1);
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_navigation_sync_a',
+    data: { action: 'expose-band', token } }));
+  assert.equal(h.offset, 115, 'a late receipt cannot overwrite the new direction');
 });
 
 test('an oversized native band falls back to the measured history window', async t => {
@@ -890,6 +941,8 @@ test('a fast downward wheel cannot advance through a whole window of unresolved 
   await h.nativeMove(-15);
   await h.press('turn_process_a:t');
   await waitFor(() => h.calls.some(call => call.args.process_page));
+  assert.equal(h.painted.filter(node => node.props.key?.startsWith('turn_process_page_')).length, 1,
+    'one loading row keeps unresolved pages from filling the viewport');
   await h.nativeMove(1000);
   await h.waitNavigation();
   assert.equal(navigations(h), 0, 'the temporary edge should not replace the unmeasured steps');
@@ -897,6 +950,37 @@ test('a fast downward wheel cannot advance through a whole window of unresolved 
   await waitFor(() => messages(h).includes('step-0'));
   await h.nativeMove(1000);
   await waitFor(() => navigations(h) > 0 && !settling(h));
+});
+
+for (const outcome of ['still at end', 'grew below', 'reversed']) test('deferred process edge rechecks its painted position when ' + outcome, async t => {
+  const steps = Array.from({ length: 420 }, (_, i) => ({ ...entry(i), message: { phase: 'commentary' } }));
+  const pages = Array.from({ length: 14 }, (_, i) => ({
+    type: 'turnProcessPage', turn_id: 't', cursor: String(i * 30), limit: 30,
+    ids: steps.slice(i * 30, (i + 1) * 30).map(item => item.id),
+  }));
+  const read = locator => ({ entries: steps.slice(Number(locator.cursor), Number(locator.cursor) + locator.limit) });
+  let release, rows = 200;
+  const pending = new Promise(resolve => { release = resolve; });
+  const h = await setup({ bodyColumns: 72, nativeContentRows: () => rows,
+    history: async ({ process_page: main, process_neighbors: neighbors = [] }) => {
+      if (!main) return { entries: pages, turns: [{ id: 't', status: 'completed', duration_ms: 6913182, history_start_loaded: true }], next_cursor: null };
+      await pending;
+      return { ...read(main), neighbors: neighbors.map(read) };
+    },
+  });
+  t.after(() => { release(); h.close(); });
+  await h.nativeMove(-30);
+  await h.press('turn_process_a:t');
+  await waitFor(() => h.calls.some(call => call.args.process_page));
+  await h.nativeMove(1000);
+  if (outcome === 'reversed') await h.nativeMove(-30);
+  if (outcome === 'grew below') rows = 600;
+  const before = h.offset;
+  release();
+  await waitFor(() => messages(h).length > 0);
+  await h.waitNavigation();
+  assert.equal(navigations(h), outcome === 'still at end' ? 1 : 0);
+  if (outcome !== 'still at end') assert.equal(h.offset, before);
 });
 
 test('a sparse expanded process hydrates the middle, not just the first and last cached pages', async t => {
@@ -1227,17 +1311,44 @@ test('a measured long process advances and reverses through its lower strip with
       data: { action: 'history-band-size', key: sensor.props.props.key, rows } }));
   };
   await report('below', 58);
-  await report('prefix', 232);
+  await report('prefix', 232.625);
   const first = messages(h)[0], oldLast = messages(h).at(-1);
   const writes = h.scrolls.length;
   await h.nativeMove(260 - h.offset);
   await waitFor(() => h.painted.some(node => node.props.key === 'codex_resident_core_a'));
+  assert.equal(h.painted.find(node => node.props.key === 'codex_history_band_above_a').props.height, 233.125,
+    'the measured sub-row prefix and half-cell gap are preserved');
   assert.ok(messages(h).includes(oldLast));
   assert.notEqual(messages(h).at(-1), oldLast);
   await h.nativeMove(-35);
   await waitFor(() => messages(h)[0] === first);
   assert.equal(h.scrolls.length, writes);
   assert.equal(navigations(h), 0);
+});
+
+test('expanding FastCtx in a promoted strip releases its old clipping height', async t => {
+  const entries = Array.from({ length: 360 }, (_, i) => ({
+    id: 'tool-' + i, turn_id: 't', ...(i % 2
+      ? { type: 'mcpToolCall', data: { server: 'fastctx', tool: 'inspect_local_file' } }
+      : { type: 'commandExecution', data: { command: 'echo ' + i } }),
+  }));
+  const h = await setup({ bodyColumns: 72, vectorControls: true, nativeContentRows: 300,
+    history: () => ({ entries, turns: [{ id: 't', status: 'completed', duration_ms: 6913182, history_start_loaded: true }], next_cursor: null }),
+  }); t.after(h.close);
+  await h.nativeMove(-90);
+  await h.press('turn_process_a:t');
+  for (const [name, rows] of [['below', 58], ['prefix', 232]]) {
+    const sensor = await waitFor(() => h.painted.find(node => node.props.key === 'codex_band_size_a_' + name));
+    await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+      data: { action: 'history-band-size', key: sensor.props.props.key, rows } }));
+  }
+  await h.nativeMove(260 - h.offset);
+  const core = await waitFor(() => h.painted.find(node => node.props.key === 'codex_resident_core_a'));
+  const button = nodes(core).find(node => node.type === 'Button' && node.props.label === '已使用 FastCtx 集成');
+  await h.press(button.props.key);
+  const tree = await h.draw();
+  assert.ok(tree.some(n => n.props.key?.startsWith('integration_')), 'the group details remain in view');
+  assert.ok(!tree.some(n => n.props.key === 'codex_resident_core_a'), 'the expanded group can grow naturally');
 });
 
 test('an oversized restored upper strip gives its spare space to earlier records before it enters view', async t => {

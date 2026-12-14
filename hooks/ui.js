@@ -349,7 +349,13 @@ function reconcileInputs(all) {
 function conversationEntries(all, page) {
   const entries = page ? page.reconciledInputs ??= reconcileInputs(all) : reconcileInputs(all);
   if (!page) return orderWaits(entries);
-  const timeline = turnTimeline(entries, page.turns, turnId => page.openTurns?.has(turnId), page.processPages);
+  let timeline = turnTimeline(entries, page.turns, turnId => page.openTurns?.has(turnId), page.processPages);
+  // Until the first native page arrives, show one loading row in place.
+  // Hundreds of pending IDs would displace the final reply and clamp the
+  // scrollbar to the new, temporary end before any step was visible.
+  const opening = page.openingProcess;
+  if (opening) timeline = timeline.filter(item => item.type !== 'turnProcessPending' ||
+    item.turn_id !== opening.turn_id || item.id === opening.id);
   return timeline.flatMap(entry => fileViewEntries(entry, page.agentId, { isOpen: key => state.folds.has(key), getDetail: path => fileStreamDetail(page, entry, path) }));
 }
 function refreshTimeline(page) {
@@ -425,8 +431,10 @@ function currentProcessPane(id, page) {
   return state.opened && state.selected === id && state.pages.get(id) === page && !state.imagePreview;
 }
 function awaitingProcessLayout(page, view) {
-  if (!page.processInFlight || !page.openTurns?.size) return false;
-  const loading = entry => entry.type === 'turnProcessPending' && page.processPages?.get(entry.pageKey)?.loading;
+  if (!page.openTurns?.size) return false;
+  // The first paint precedes the read. Likewise the cache may be ready
+  // before the placeholder has been replaced in the mounted timeline.
+  const loading = entry => entry.type === 'turnProcessPending' && !entry.error;
   return view.entries.some(loading) || page.lowerBand?.entries?.some(loading);
 }
 function processViewportPages(page) {
@@ -514,6 +522,8 @@ async function loadProcessPage($, id, ref, neighbors = []) {
     }
   } finally {
     page.processInFlight--;
+    const opening = pages.get(page.openingProcess?.pageKey);
+    if (opening?.records || opening?.error) page.openingProcess = null;
     // A legacy helper or a large page may return just the first result.
     for (const item of batch) if (pages.get(item.pageKey) === request) pages.delete(item.pageKey);
     if (!page.processInFlight && current() && !page.navigationTimeline && !page.disclosurePlacement?.running && !page.bandExposure) {
@@ -576,8 +586,9 @@ async function placeDisclosure($, id, page, { key, entry, generation, geometry, 
   }
   let changed;
   try {
+    const revision = paneRevision;
     changed = apply();
-    await invalidate($);
+    if (revision === paneRevision) await invalidate($);
     if (marker) {
       for (const delay of [0, 16, 32, 64]) {
         if (!canPlace()) break;
@@ -617,6 +628,7 @@ async function toggleTurnProcess($, id, page, key, entry, generation, geometry) 
   const applied = await placeDisclosure($, id, page, { key, entry, generation, geometry, keepHeight: entry.open }, () => {
     page.shortFillDirection = page.processDirection = 1;
     page.openTurns ??= new Set();
+    page.openingProcess = !entry.open && page.hasHistoryBands ? entry.firstPage : null;
     if (entry.open) {
       page.openTurns.delete(entry.turn_id);
       for (const [pageKey, value] of page.processPages ?? []) {
@@ -626,7 +638,20 @@ async function toggleTurnProcess($, id, page, key, entry, generation, geometry) 
     refreshTimeline(page);
     return true;
   });
-  if (applied && state.generation === generation && !entry.open && entry.firstPage) void loadProcessPage($, id, entry.firstPage);
+  if (applied && state.generation === generation && !entry.open && entry.firstPage) {
+    const first = entry.firstPage;
+    const next = new Map();
+    const start = page.livePositions?.get(entryKey(first));
+    if (page.openingProcess === first && start != null) {
+      for (let i = start + 1; i < page.live.length && i <= start + 100; i++) {
+        const item = page.live[i];
+        if (item.turn_id !== first.turn_id || !item.locator || item.pageKey === first.pageKey || page.processPages?.has(item.pageKey)) continue;
+        if (!next.has(item.pageKey)) next.set(item.pageKey, item);
+        if (next.size === PROCESS_BATCH_SIZE - 1) break;
+      }
+    }
+    void loadProcessPage($, id, first, [...next.values()]);
+  }
 }
 function timelineWindow(page, count = page.windowSize ?? VISIBLE_ENTRIES, from) {
   const all = page.navigationTimeline ?? (page.timeline ??= conversationEntries(page.live, page));
@@ -731,6 +756,7 @@ function cancelNavigation(page, keepBandCore = false) {
   page.layoutFloor = null; page.measureAnchor = null; page.historyPositionedAt = null;
   page.scroller?.cancel(); page.scroller = null; page.edgeGesture = null; page.readingAnchor = null;
   page.historyApproach = 0; page.boundary = null; page.disclosurePlacement = null;
+  page.pendingLowerRead = null;
 }
 function resetTailWindow(page) {
   cancelNavigation(page);
@@ -755,7 +781,7 @@ function reachesTail(page, view) {
 }
 function promoteUpperBand(page, e) {
   const band = page.upperBand, all = page.timeline;
-  if (!all || !band?.groups?.length || !band.naturalRows || band.rows < band.naturalRows ||
+  if (!all || !band?.groups?.length || band.pending || !band.naturalRows || band.rows < band.naturalRows ||
       e.offset + e.bodyRows + 1 > band.rows || band.timeline !== all) return false;
   const first = band.groups[0], last = band.groups.at(-1);
   if (first.start <= 0 || last.end > drawnWindow(page).start) return false;
@@ -771,13 +797,12 @@ function promoteUpperBand(page, e) {
   page.windowSize = last.end - first.start;
   page.renderedWindow = null; page.renderedGroups = band.groups;
   page.upperBand = null; page.lowerBand = null; page.bandIntent = 0;
-  page.readingAnchor = null; page.measureAnchor = null; page.historyApproach = 0;
+  page.readingAnchor = null; page.measureAnchor = null; page.historyApproach = -1;
   return true;
 }
 function promoteLowerBand(page, e) {
   const band = page.lowerBand, all = page.timeline;
-  if (!band?.open || !band.naturalRows || band.rows < band.naturalRows || band.pending || band.timeline !== all ||
-      paneEnd(e) - e.offset + e.bodyRows + 1 > band.rows) return false;
+  if (!band?.open || !band.naturalRows || band.rows < band.naturalRows || band.pending || band.timeline !== all) return false;
   const first = band.groups[0], last = band.groups.at(-1);
   if (!first || last.end >= all.length) return false;
   let core = page.bandCore, prefixRows;
@@ -792,10 +817,14 @@ function promoteLowerBand(page, e) {
     prefixRows = prefix.rows + bandSeamRows;
   }
   if (prefixRows > maxBandRows) return false;
+  // Exclude the measured composer below the strip. Its height changes
+  // with width, wrapping and attachments. A missing measurement is safe.
+  if (paneEnd(e) - e.offset + e.bodyRows + 1 > band.rows + (page.processFooter?.rows ?? 0)) return false;
   const remember = frame => frame && { seam: frame.seam, columns: frame.columns, bodyRows: frame.bodyRows,
     rows: frame.rows, open: frame.open, token: ++navigationSequence };
   const trail = page.bandTrail ??= [];
-  trail.push({ core, upper: remember(page.upperBand), lower: remember(band), end: paneEnd(e) });
+  trail.push({ core, upper: remember(page.upperBand), lower: remember(band),
+    end: Math.min(paneEnd(e), Math.max(2, prefixRows + band.rows - e.bodyRows)) });
   // Every component before this band has an explicit native height. Reuse
   // their real measured extent as the prefix for the next window. The older
   // window stays in the trail and is restored on approach from this side.
@@ -803,8 +832,38 @@ function promoteLowerBand(page, e) {
   page.windowStart = first.start; page.windowEnd = last.end; page.windowSize = last.end - first.start;
   page.renderedWindow = null; page.renderedGroups = band.groups;
   page.upperBand = null; page.lowerBand = null; page.bandIntent = 1;
-  page.historyApproach = 0; page.boundary = null;
+  page.historyApproach = 1; page.boundary = null; page.pendingLowerRead = null;
   return true;
+}
+// A scroll payload from the placeholder frame can be many screens out of
+// date when the process arrives. Read the painted viewport in a registered
+// dispatch so the probe is cancelled without writing a scroll position.
+async function confirmLowerEdge($, id, page) {
+  const generation = state.generation, scroll = page.scrollGeneration;
+  const current = () => currentProcessPane(id, page) && state.generation === generation && page.scrollGeneration === scroll &&
+    !page.followTail && !page.tailRequest && !page.navigationRequest && !page.navigating && !page.bandExposure;
+  if (!current()) return false;
+  await refreshPaneGeometry($, page).catch(() => {});
+  if (!current()) return false;
+  let position;
+  const probe = { probing: true, observe(e) {
+    position = { offset: Math.max(0, e.offset - e.by), contentRows: e.contentRows, bodyRows: e.bodyRows };
+    return { deny: probeDenial };
+  } };
+  await scrollPane($, { to: 'end' }, current, probe).catch(() => {});
+  if (!current() || !position || reachesTail(page, drawnWindow(page))) return false;
+  const { offset, contentRows, bodyRows } = position;
+  if (awaitingProcessLayout(page, drawnWindow(page))) {
+    page.historyApproach = 1; page.pendingLowerRead = scroll;
+    return false;
+  }
+  if (paneEnd(position) - offset > historyMargin(position, true)) return false;
+  if (promoteLowerBand(page, position)) {
+    await invalidate($);
+    queueProcessHydration($, id, page);
+    return false;
+  }
+  return atPaneBottom(offset, contentRows, bodyRows, 'desktop');
 }
 function restoreBandOnApproach(page, e) {
   const trail = page.bandTrail, all = page.timeline;
@@ -829,33 +888,47 @@ function waitForUpperBand($, id, page) {
     if ((state.scroll.get(id) || 0) <= 1) return requestHistoryNavigation($, id, -1);
   });
 }
+// A short remainder at the head of the cache may be smaller than the
+// viewport. Join the next cursor first so the two paint positions don't
+// overlap during the transfer.
+function needsEarlierBatch(page, bodyRows) {
+  const band = page.upperBand;
+  return band?.groups?.[0]?.start === 0 && page.cursor && !page.historyError &&
+    (!band.naturalRows || band.naturalRows - band.rows < 3 * bodyRows);
+}
 async function resumeUpperBand($, id, page) {
   const geometry = page.scrollGeometry, offset = state.scroll.get(id) ?? 0, band = page.upperBand;
-  if (!geometry || offset > 1 || !band?.groups?.length) return false;
+  if (!geometry || !band?.groups?.length || offset > historyMargin(geometry, true)) return false;
   if (promoteUpperBand(page, { ...geometry, offset })) {
-    waitForUpperBand($, id, page);
+    if (offset <= 1) waitForUpperBand($, id, page);
     await invalidate($);
+    return true;
+  }
+  if (needsEarlierBatch(page, geometry.bodyRows)) {
+    page.historyApproach = -1;
+    await history($, id);
     return true;
   }
   if (band.naturalRows > band.rows) {
     return exposeUpperBand($, id, page, offset);
   }
-  if (band.groups[0].start === 0 && page.cursor && !page.historyError) {
-    page.historyApproach = -1;
-    await history($, id);
-    return true;
-  }
   if (!band.naturalRows) { page.resumeOnBandSize = true; return true; }
   return band.groups[0].start === 0 && !page.cursor;
 }
+const reversalSlop = 2;
 function exposeUpperBand($, id, page, offset) {
   if (page.bandExposure) return true;
   const frame = page.upperBand, delta = frame.naturalRows - frame.rows;
   if (delta <= 0) return false;
   const token = ++navigationSequence;
-  const exposure = page.bandExposure = { token, frame, rows: frame.rows, delta, offset, attempt: 0,
-    marker: `codex_band_exposure_${id}_${token}`, strip: page.captureBandStrip?.() };
+  const bodyRows = page.scrollGeometry?.bodyRows || 0;
+  const coverRows = offset + bodyRows + 1 + reversalSlop;
+  const from = Math.max(0, offset - Math.max(2 * bodyRows, 24));
+  const exposure = page.bandExposure = { token, frame, rows: frame.rows, delta, offset, minOffset: offset, attempt: 0, coverRows,
+    extent: (page.scrollGeometry?.contentRows || 0) + delta,
+    marker: `codex_band_exposure_${id}_${token}`, strip: page.captureBandStrip?.(coverRows, from) };
   frame.rows += delta; page.historyApproach = 0; page.bandIntent = 0;
+  page.waitingBand = null; page.resumeOnBandSize = false;
   void invalidate($);
   const retry = () => {
     if (page.bandExposure !== exposure || exposure.running) return;
@@ -873,17 +946,33 @@ async function placeExposedBand($, id, page, token) {
   exposure.running = true;
   const current = () => state.opened && state.selected === id && page.bandExposure === exposure && page.upperBand === exposure.frame;
   try {
+    // With room ahead, commit just after a wheel packet or once the gesture
+    // has gone quiet. A late paint ACK between packets can otherwise replace
+    // a newer native scroll with the offset sampled before it.
+    const age = Date.now() - page.lastWheelAt;
+    if (exposure.offset > 2 * page.scrollGeometry.bodyRows && age > 32 && age < desktopWheelQuietMs) {
+      await new Promise(resolve => {
+        exposure.onMovement = resolve;
+        $.clock.after(desktopWheelQuietMs - age, resolve);
+      });
+      exposure.onMovement = null;
+    }
     for (const delay of [0, 16, 32, 64, 128, 192]) {
       if (!current()) break;
       if (delay) { await new Promise(resolve => $.clock.after(delay, resolve)); await refreshPaneGeometry($, page); }
-      const target = exposure.offset + exposure.delta;
       const controller = { pending: true, observe: e => {
+        // The host can see a wheel before its person event has reached the
+        // plugin. Never undo that movement with the earlier frame's offset.
+        const native = e.offset - e.by;
+        const origin = native >= 0 && native < exposure.offset - reversalSlop &&
+          native >= exposure.offset - 2 * e.bodyRows ? native : exposure.offset;
+        const target = origin + exposure.delta;
         if (paneEnd(e) < target) return { deny: 'unpainted extent' };
         exposure.target = target;
         return { ...e, offset: target };
       } };
       const result = await scrollPane($, { to: { key: exposure.marker }, block: 'start' }, current, controller).catch(() => ({ deny: 'unpainted' }));
-      if (!result?.deny && current()) { exposure.placed = true; state.scroll.set(id, target); break; }
+      if (!result?.deny && current() && exposure.target != null) { exposure.placed = true; state.scroll.set(id, exposure.target); break; }
     }
   } finally {
     if (page.bandExposure === exposure) {
@@ -1571,7 +1660,7 @@ async function chooseAttachments($, id, source = 'file') {
       }
       const hadError = page.historyError;
       page.cursor = result.next_cursor ?? null; page.historyError = '';
-      if (changed || cursorChanged || hadError) await invalidate($);
+      if (!state.opening && (changed || cursorChanged || hadError)) await invalidate($);
       queueHistoryPrefetch($, id);
     } catch (error) {
       if (state.opened && state.selected === id && state.generation === gen) {
@@ -1617,7 +1706,7 @@ async function chooseAttachments($, id, source = 'file') {
         // A successful end move doesn't guarantee the host will keep following
         // the next tree. Paint each accepted live change with its tail request.
         await requestTail($, id);
-      } else if (dirty) await invalidate($);
+      } else if (dirty && !state.opening) await invalidate($);
       const selected = state.agents.find((agent) => idOf(agent) === id);
       if (selected && selected.status !== 'starting' && !page.historyChecked) await latestHistory($, id);
       if (state.opened && state.selected === id && state.generation === gen) {
@@ -1758,15 +1847,16 @@ async function chooseAttachments($, id, source = 'file') {
       } finally { request.finish(); }
     }
   }
-  async function select($, id, gen) {
+  async function select($, id) {
     state.selected = id; state.imagePreview = null;
     const page = pageFor(id); page.historyLoading = false; page.historyRequest = null;
     resetTailWindow(page);
     page.scrollGeometry = null;
     state.scroll.delete(id);
     page.detailRequests.clear();
+    // The opening tail request paints the merged live and saved timeline.
+    // Avoid painting a partial history between the two reads.
     await poll($);
-    if (state.opened && state.generation === gen && state.selected === id) await invalidate($);
   }
   async function showImagePreview($, id, preview) {
     if (!state.opened || state.selected !== id || !state.folds.has(preview.foldKey)) return;
@@ -1810,7 +1900,7 @@ async function chooseAttachments($, id, source = 'file') {
     await invalidateEntry($);
     if (!current()) return;
     const selected = id ? state.agents.find((agent) => idOf(agent) === id) : mostRecentAgent(state.agents);
-    if (selected) await select($, idOf(selected), gen);
+    if (selected) await select($, idOf(selected));
     else { state.selected = null; state.opening = false; if (!state.error) state.error = id ? '未找到此代理。请重新读取代理列表。' : '当前会话没有可打开的 Codex 代理。'; await invalidate($); }
     if (!current()) return;
     const result = await $.ui.open({ id: PANE, title: 'Codex', focus: true, closeOnEscape: true, rows: 24 });
@@ -2011,12 +2101,21 @@ export function registerUI(on) {
     const oldGeometry = page?.scrollGeometry, geometry = { contentRows: e.contentRows, bodyRows: e.bodyRows };
     const viewportOffset = state.scroll.get(id) ?? Math.max(0, originOffset);
     const owner = page?.navigationOwner;
+    if (page && desktop && direction) page.lastWheelAt = now;
     if (page?.bandExposure) {
       const transaction = page.bandExposure;
-      // A reversal before placement stays on the old, still visible strip.
-      if (e.by > 0 && transaction.target == null && Math.abs(e.offset - e.by - transaction.offset) <= 2) {
-        transaction.frame.rows = transaction.rows; page.bandExposure = null; void invalidate($);
-      } else return next(e);
+      if (transaction.target != null || !direction || Math.abs(originOffset - transaction.offset) > 2) return next(e);
+      transaction.onMovement?.();
+      // Carry wheel motion while the old strip is visible. A small rebound
+      // should not tear down the preload and restart it on the next tick.
+      transaction.minOffset = Math.min(transaction.minOffset, e.offset);
+      if (e.offset - transaction.minOffset <= reversalSlop) {
+        transaction.offset = e.offset;
+        state.scroll.set(id, e.offset);
+        page.scrollGeometry = geometry;
+        return next(e);
+      }
+      transaction.frame.rows = transaction.rows; page.bandExposure = null; void invalidate($);
     }
     const nativeTarget = owner?.staged ? page.scroller?.nativeTarget : null;
     // Only a real placement can reset the native origin during a transaction.
@@ -2127,7 +2226,7 @@ export function registerUI(on) {
     // Desktop reports content growth/resizing as person scrolls even when the
     // viewport did not move. That is not an instruction to stop live following.
     const view = page && drawnWindow(page);
-    const newest = reachesTail(page, view);
+    const newest = reachesTail(page, view) && !(page.hasHistoryBands && awaitingProcessLayout(page, view));
     const grew = oldGeometry && e.contentRows - e.bodyRows > oldGeometry.contentRows - oldGeometry.bodyRows;
     if (page && !page.scroller?.pending && (e.by === 0 || clampedToEnd || page.followTail && tail && !page.windowAnchor && newest && direction > 0)) {
       // A mounted Markdown leaf can grow after the first placement and before
@@ -2149,7 +2248,7 @@ export function registerUI(on) {
         anchor.movement += movement;
         if (anchor.measuring) anchor.dirty = true;
       } else if (anchor) { page.readingAnchor = null; page.measureAnchor = null; }
-      page.historyApproach = direction; page.boundary = null;
+      page.historyApproach = direction; page.boundary = null; page.pendingLowerRead = null;
       if (movement && page.openTurns?.size) {
         page.processDirection = direction;
         queueProcessHydration($, id, page);
@@ -2202,7 +2301,11 @@ export function registerUI(on) {
       }
       // Several pending pages can fit on one line each. Moving the whole
       // window past them would skip the steps the reader just expanded.
-      if (page.hasHistoryBands && later && awaitingProcessLayout(page, view)) return next(e);
+      if (page.hasHistoryBands && later && awaitingProcessLayout(page, view)) {
+        if (atBottom) page.pendingLowerRead = page.scrollGeneration;
+        queueProcessHydration($, id, page);
+        return next(e);
+      }
       if (page.hasHistoryBands && later && promoteLowerBand(page, e)) {
         void invalidate($); return next(e);
       }
@@ -2217,13 +2320,16 @@ export function registerUI(on) {
           !page.cursor && page.upperBand.rows >= page.upperBand.naturalRows && page.upperBand.naturalRows > 0) {
         return next(e);
       }
-      if (page.hasHistoryBands && earlier && atEdge && page.upperBand?.naturalRows > page.upperBand.rows) {
-        exposeUpperBand($, id, page, e.offset);
-        return next(e);
-      }
-      if (page.hasHistoryBands && earlier && atEdge && page.upperBand?.groups?.[0]?.start === 0 && page.cursor && !page.historyError) {
+      if (page.hasHistoryBands && earlier && needsEarlierBatch(page, e.bodyRows)) {
+        // Restoring a previous window already sets the upward direction.
+        // Its first record can still be the start of the local cache. Merge
+        // the next cursor on approach, independently of direction changes.
         page.historyApproach = -1;
         void history($, id);
+        return next(e);
+      }
+      if (page.hasHistoryBands && earlier && page.upperBand?.naturalRows > page.upperBand.rows) {
+        exposeUpperBand($, id, page, e.offset);
         return next(e);
       }
       if (page.hasHistoryBands && (earlier || later) && !atEdge) {
@@ -2236,8 +2342,7 @@ export function registerUI(on) {
             page.lowerBand.open = true;
             if (page.lowerBand.naturalRows) page.lowerBand.rows = page.lowerBand.naturalRows + 1;
           }
-          if (earlier && page.cursor && page.bandCanMerge) void history($, id);
-          else void invalidate($);
+          void invalidate($);
         }
         return next(e);
       }
@@ -2318,9 +2423,14 @@ export function registerUI(on) {
     }
     if (e.data?.action === 'history-band-size') {
       const page = pageFor(state.selected);
+      if (e.element === `codex_band_size_${state.selected}_footer`) {
+        const footer = page.processFooter;
+        if (footer && footer.token === e.data.key && Number.isSafeInteger(e.data.rows) && e.data.rows > 0) footer.rows = e.data.rows;
+        return {};
+      }
       if (e.element === `codex_band_size_${state.selected}_prefix`) {
         const prefix = page.lowerPrefix;
-        if (prefix && prefix.token === e.data.key && Number.isSafeInteger(e.data.rows) && e.data.rows > 0) prefix.rows = e.data.rows;
+        if (prefix && prefix.token === e.data.key && Number.isFinite(e.data.rows) && e.data.rows > 0 && e.data.rows <= maxBandRows) prefix.rows = e.data.rows;
         return {};
       }
       const upper = e.element === `codex_band_size_${state.selected}_above`;
@@ -2342,7 +2452,10 @@ export function registerUI(on) {
         if (lower && frame.open && frame.rows !== frame.naturalRows + 1) {
           frame.rows = frame.naturalRows + 1; await invalidateTailLayout($, page);
         }
-        if (upper && page.resumeOnBandSize) {
+        if (upper && (page.resumeOnBandSize || page.historyApproach === -1 && !page.followTail &&
+            !page.windowAnchor && !page.bandExposure && !page.navigating && !page.navigationRequest && !page.tailRequest &&
+            !page.historyLoading && !page.historyError && !page.edgeGesture && !page.disclosurePlacement?.running &&
+            frame.naturalRows > frame.rows)) {
           page.resumeOnBandSize = false;
           if (await resumeUpperBand($, state.selected, page)) return {};
         }
@@ -2375,6 +2488,10 @@ export function registerUI(on) {
         page.historyApproach = 0;
         page.boundary = null;
         if (direction < 0 && page.hasHistoryBands && await resumeUpperBand($, id, page)) return {};
+        if (direction > 0 && page.hasHistoryBands && page.openTurns?.size) {
+          page.pendingLowerRead = null;
+          if (!await confirmLowerEdge($, id, page)) return {};
+        }
       }
       const scrollGeneration = page.scrollGeneration;
       $.clock.after(0, () => {
@@ -2502,7 +2619,7 @@ function renderPane($, e, next) {
     });
     const { Box, Text, Button, Input, Markdown, Image, Code, Svg, Client } = budget.ui;
     const selected = state.agents.find((agent) => idOf(agent) === id);
-    if (state.opening && !selected) return Text({ size: 'caption', dimColor: true, children: ['正在打开对话…'] });
+    if (state.opening) return Text({ size: 'caption', dimColor: true, children: ['正在打开对话…'] });
     if (!selected) return Box({ key: 'codex_recovery', flexDirection: 'column', gap: 'sm', children: [Text({ size: 'caption', dimColor: true, children: [state.error || '重新读取代理列表以恢复对话。'] }), Button({ key: 'codex_retry', variant: 'secondary', label: '重新读取', onPress: () => openAgent($, state.requested) })] });
     const page = pageFor(id), control = controlFor(id);
     page.surface = e.surface;
@@ -2585,6 +2702,11 @@ function renderPane($, e, next) {
     };
     const disclosure = (key, label, onPress, entry, integration = false, expanded) => {
       const activate = entry && entry.type !== 'turnSummary' ? (...args) => {
+        if (page.hasHistoryBands && (page.bandCore || page.upperBand?.entries?.some(item => entryKey(item) === entryKey(entry)))) {
+          // A disclosure inside a fixed, measured lane must regain natural
+          // height before its children mount. Keep the clicked row in place.
+          return placeDisclosure($, id, page, { key, entry, generation, geometry: e.props?.scroll }, () => onPress(...args));
+        }
         page.scrollGeneration++; page.readingAnchor = null; page.historyApproach = 0; page.boundary = null;
         if (!page.followTail) holdWindow(page); page.windowAnchor = entryKey(entry);
         // Request the reading anchor without blocking the visible disclosure.
@@ -2599,6 +2721,7 @@ function renderPane($, e, next) {
             : caption(`icon_${key}`, expanded ? '⌄' : '›'),
         ] });
       }
+      if (entry && e.surface === 'desktop' && typeof Client === 'function') control.navigationActions.set(key, activate);
       const button = Button({ key, plain: true, dimColor: true, label: `${label}${typeof expanded === 'boolean' && !vector ? ` ${expanded ? '⌄' : '›'}` : ''}`, onPress: activate });
       const children = [button];
       if (vector) {
@@ -3029,8 +3152,29 @@ function renderPane($, e, next) {
     const headerNode = Box({ key: 'codex_navigation', flexDirection: 'column', gap: 'sm', children: navigation });
     // Keep the history window stable as the draft consumes its wire allowance.
     const draftReserve = Math.max(0, INPUT_RENDER_LIMIT - control.draft.length);
-    const composerNode = budget.reserveChars(Box({ key: `codex_composer_${id}`, flexDirection: 'column', flexShrink: 0, ...(e.surface === 'desktop' ? { gap: 0 } : { gap: 'sm', borderStyle: 'round', borderDimColor: true, padding: 1 }), children: composer }), 0, draftReserve);
-    let renderedContent;
+    const measureProcess = useBands && !page.followTail && !page.adding && page.openTurns?.size;
+    // The native validator accepts three percentage digits per Box. Measure
+    // the prefix at 32x so a round trip preserves even a partial cell, and
+    // the shorter sections at 128x so accumulated rounding stays subpixel.
+    const sizeSensor = (key, props, factors = []) => {
+      const scale = factors.reduce((n, factor) => n * factor, 1);
+      const height = Math.max(bodyRows, page.scrollGeometry?.contentRows || 0);
+      let node = Client({ key, module: './history-size.js', width: 1, height: '100%',
+        props: { ...props, ...(scale > 1 ? { scale } : {}), contentRows: Math.min(131072, height * scale) } });
+      for (const factor of factors) {
+        node = Box({ height: `${factor * 100}%`, flexShrink: 0, width: 0, overflow: 'hidden', flexDirection: 'column', children: [node] });
+      }
+      return node;
+    };
+    const laneSensor = (scope, token) => Box({ position: 'absolute', left: 0, top: 0, bottom: 0, width: 0, overflow: 'hidden', children: [
+      sizeSensor(`codex_band_size_${id}_${scope}`, { key: token, band: true, upper: scope === 'above' }, scope === 'prefix' ? [4, 8] : []),
+    ] });
+    if (measureProcess) {
+      if (page.processFooter?.columns !== e.props.bodyColumns) page.processFooter = { token: ++navigationSequence, columns: e.props.bodyColumns };
+      composer.push(laneSensor('footer', page.processFooter.token));
+    } else page.processFooter = null;
+    const composerNode = budget.reserveChars(Box({ key: `codex_composer_${id}`, flexDirection: 'column', flexShrink: 0, ...(measureProcess ? { position: 'relative' } : {}), ...(e.surface === 'desktop' ? { gap: 0 } : { gap: 'sm', borderStyle: 'round', borderDimColor: true, padding: 1 }), children: composer }), 0, draftReserve);
+    let renderedContent, transferHeight = 0;
     const root = (content, scroll = e.props?.scroll, reserving = false) => {
       renderedContent = content;
       // Keep the message port in the viewport: desktop surfaces may suspend
@@ -3043,9 +3187,10 @@ function renderPane($, e, next) {
       // A resize can put a previously moving reader at a physical endpoint.
       // The host has no further displacement to report there.
       let boundaryDirection = 0;
-      if (e.surface === 'desktop' && !page.edgeGesture && Number.isFinite(scroll?.offset)) {
-        if (page.historyApproach === -1 && hasEarlier && scroll.offset === 0) boundaryDirection = -1;
-        if (page.historyApproach === 1 && hasLater && atPaneBottom(scroll.offset, contentRows, bodyRows, 'desktop')) boundaryDirection = 1;
+      if (e.surface === 'desktop' && !page.edgeGesture && (Number.isFinite(scroll?.offset) || page.pendingLowerRead === page.scrollGeneration)) {
+        if (page.historyApproach === -1 && hasEarlier && offset === 0) boundaryDirection = -1;
+        if (page.historyApproach === 1 && hasLater && (page.pendingLowerRead === page.scrollGeneration ||
+            atPaneBottom(offset, contentRows, bodyRows, 'desktop'))) boundaryDirection = 1;
       }
       const requestedDirection = boundaryDirection || (short && (fillDirection < 0 ? hasEarlier : hasLater) ? fillDirection : 0);
       const edgeDirection = !canRequest || requestedDirection > 0 && useBands && awaitingProcessLayout(page, view) ? 0 : requestedDirection;
@@ -3060,7 +3205,7 @@ function renderPane($, e, next) {
           typeof Svg === 'function' ? Svg({ key: `codex_history_settling_spinner_${id}`, source: '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="none" stroke="#888" stroke-opacity=".25" stroke-width="1.5"/><path d="M8 2a6 6 0 0 1 6 6" fill="none" stroke="#888" stroke-width="1.5"><animateTransform attributeName="transform" type="rotate" from="0 8 8" to="360 8 8" dur=".8s" repeatCount="indefinite"/></path></svg>', alt: settlingLabel, width: 18, height: 18, isInteractive: true }) : caption(`codex_history_settling_label_${id}`, settlingLabel),
         ] }),
       ] })] : [];
-      const frame = Box({ key: 'codex_conversation', position: 'relative', overflow: 'hidden', flexDirection: 'column', gap: 'lg', ...(e.surface === 'desktop' ? { backgroundColor: 'composerSidebarBackground' } : {}), ...(fillPane ? { minHeight: Math.max(bodyRows, page.layoutFloor || 0, page.disclosurePlacement?.minHeight ?? 0) } : {}), children: [...sync, tailMarker, headerNode, ...content, ...(hasLater ? [historyEnd] : []), composerNode, ...loadingLayer, ...(fillPane ? [overlay(scroll)] : page.awayFromBottom || hasLater ? [jumpNode] : [])] });
+      const frame = Box({ key: 'codex_conversation', position: 'relative', overflow: 'hidden', flexDirection: 'column', gap: 'lg', ...(e.surface === 'desktop' ? { backgroundColor: 'composerSidebarBackground' } : {}), ...(fillPane ? { minHeight: Math.max(bodyRows, transferHeight, page.layoutFloor || 0, page.disclosurePlacement?.minHeight ?? 0) } : {}), children: [...sync, tailMarker, headerNode, ...content, ...(hasLater ? [historyEnd] : []), composerNode, ...loadingLayer, ...(fillPane ? [overlay(scroll)] : page.awayFromBottom || hasLater ? [jumpNode] : [])] });
       return frame;
     };
     // Preserve the partitions already on screen. Joining newly prepended tool
@@ -3096,12 +3241,7 @@ function renderPane($, e, next) {
     const decorations = [markerGroup(maxToken, markerBudgetKey, []), ...(canWatchSize ? [
       prefixBox('timeline', 1, [], markerBudgetKey, maxToken), prefixBox('file', 0, [], markerBudgetKey, maxToken),
     ] : [])];
-    const measureProcess = useBands && !page.followTail && !page.adding && page.openTurns?.size;
-    const prefixSensor = token => Box({ position: 'absolute', left: 0, top: 0, bottom: 0, width: 0, overflow: 'hidden', children: [
-      Client({ key: `codex_band_size_${id}_prefix`, module: './history-size.js', width: 1, height: '100%',
-        props: { key: token, band: true, contentRows: Math.max(bodyRows, page.scrollGeometry?.contentRows || 0) } }),
-    ] });
-    if (measureProcess) decorations.push(prefixSensor(maxToken));
+    if (measureProcess) decorations.push(laneSensor('prefix', maxToken));
     const measuredShell = budget.cost(root([timeline(decorations)], e.props?.scroll, true));
     const spinnerCost = budget.cost(historySpinner);
     // Only one inline copy notice can be active. The shell's text slack
@@ -3122,6 +3262,13 @@ function renderPane($, e, next) {
     const pageGroupLimit = { ...GROUP_RENDER_LIMIT,
       wireChars: Math.min(GROUP_RENDER_LIMIT.wireChars, Math.max(512, Math.floor((paneLimit.wireChars - shellCost.wireChars) / 2) - 1024)) };
     let retained = page.adding;
+    // A measured lane can be larger than the normal core allowance when
+    // the opposite lane was empty. It already fit the whole pane; preserve
+    // its boundaries and height instead of trimming it during promotion.
+    if (!retained && !page.windowAnchor && page.bandCore && groups[0]?.key === page.bandCore.first &&
+        groups.at(-1)?.key === page.bandCore.last) {
+      retained = { start: groups[0].start, end: groups.at(-1).end };
+    }
     const anchor = page.windowAnchor ? (page.navigationTimeline ?? page.timeline).findIndex(entry => entryKey(entry) === page.windowAnchor) : undefined;
     if (!retained && page.disclosurePrefix?.key === page.windowAnchor && anchor >= 0) {
       const first = groups.find(group => group.key === page.disclosurePrefix.first);
@@ -3208,9 +3355,9 @@ function renderPane($, e, next) {
       const coreSections = bandSections(rows, budget.cost);
       const matches = bandCore.partCounts?.length === coreSections.length && coreSections.every((section, i) => section.length === bandCore.partCounts[i]);
       contentTimeline = nativeBand(`codex_resident_core_${id}`, bandCore, coreSections.map(stack), bandCore.align === 'start');
-      if (matches) compactCore = visibleRows => {
+      if (matches) compactCore = (visibleRows, visibleFrom) => {
         const reduced = cropBandSections({ sections: coreSections, heights: bandCore.partRows, naturalRows: bandCore.naturalRows,
-          height: bandCore.rows, visibleRows, alignStart: bandCore.align === 'start', Box });
+          height: bandCore.rows, visibleRows, visibleFrom, alignStart: bandCore.align === 'start', Box });
         return reduced ? nativeBand(undefined, bandCore, reduced, bandCore.align === 'start') : null;
       };
     }
@@ -3218,7 +3365,6 @@ function renderPane($, e, next) {
     const priorPrefix = page.lowerPrefix;
     page.lowerPrefix = null;
     page.captureBandStrip = null;
-    page.bandCanMerge = false;
     if (!useBands || (!hasEarlier && !upperSummary) || !selectedGroups.length) page.upperBand = null;
     if (!useBands || !hasLater || !selectedGroups.length) page.lowerBand = null;
     if (useBands && selectedGroups.length && (hasEarlier || hasLater || upperSummary)) {
@@ -3293,13 +3439,9 @@ function renderPane($, e, next) {
           if (frame.naturalRows) frame.rows = frame.naturalRows + 1;
         }
         frame.rows ??= upper && bandCore ? bandCore.prefixRows ?? 0 : Math.min(bodyRows * 2, Math.max(1, Math.floor(gapRows + messagePadding)));
-        if (upper) page.bandCanMerge = true;
         const name = upper ? 'above' : 'below';
         const key = `codex_history_band_${name}_${id}`;
-        const sensor = Box({ position: 'absolute', left: 0, top: 0, bottom: 0, width: 0, overflow: 'hidden', children: [
-          Client({ key: `codex_band_size_${id}_${name}`, module: './history-size.js', width: 1, height: '100%',
-            props: { key: frame.token, band: true, contentRows: Math.max(bodyRows, page.scrollGeometry?.contentRows || 0) } }),
-        ] });
+        const sensor = laneSensor(name, frame.token);
         const sections = upper ? bandSections(children, budget.cost) : null;
         let measured = children;
         if (sections) {
@@ -3307,29 +3449,21 @@ function renderPane($, e, next) {
           if (frame.partToken !== frame.token || frame.partCounts?.length !== counts.length || counts.some((n, i) => frame.partCounts[i] !== n)) {
             frame.partToken = frame.token; frame.partCounts = counts; frame.partRows = counts.map(() => 0);
           }
-          // The desktop host accepts up to three percentage digits per Box.
-          // Compose the scale so its sub-row measurement passes native validation.
-          const partSensor = part => {
-            const scale = 8 * 8 * 2;
-            let node = Client({ key: `codex_band_part_${id}_${part}`, module: './history-size.js', width: 1, height: '100%',
-              props: { key: frame.token, part, scale, contentRows: Math.max(32, Math.min(131072, (page.scrollGeometry?.contentRows || bodyRows) * scale)) } });
-            for (const height of ['200%', '800%', '800%']) {
-              node = Box({ height, flexShrink: 0, width: 0, overflow: 'hidden', flexDirection: 'column', children: [node] });
-            }
-            return node;
-          };
           measured = sections.map((section, part) => Box({ position: 'relative', flexDirection: 'column', flexShrink: 0, rowGap: 1, minWidth: 0, children: [
             ...section, ...(sections.length > 1 ? [Box({ position: 'absolute', left: 0, top: 0, bottom: 0, width: 0, overflow: 'hidden', flexDirection: 'column', children: [
-              partSensor(part),
+              sizeSensor(`codex_band_part_${id}_${part}`, { key: frame.token, part }, [2, 8, 8]),
             ] })] : []),
           ] }));
-          frame.compact = visibleRows => {
-            const reduced = cropBandSections({ sections, heights: frame.partRows, naturalRows: frame.naturalRows, height: frame.rows, visibleRows, alignStart: false, Box });
+          frame.compact = (visibleRows, visibleFrom) => {
+            const reduced = cropBandSections({ sections, heights: frame.partRows, naturalRows: frame.naturalRows, height: frame.rows, visibleRows, visibleFrom, alignStart: false, Box });
             return reduced ? nativeBand(undefined, frame, reduced, false) : null;
           };
         }
-        return Box({ key, overflow: 'hidden', flexShrink: 0,
-          height: frame.rows, flexDirection: upper ? 'column-reverse' : 'column', children: [
+        // A hydrated tool group can grow between paints. The lower lane has
+        // no reading position below it to preserve, so let it grow in flow.
+        const grows = !upper && frame.open && page.openTurns?.size && !page.adding;
+        return Box({ key, flexShrink: 0, ...(grows ? { minHeight: frame.rows } : { height: frame.rows, overflow: 'hidden' }),
+          flexDirection: upper ? 'column-reverse' : 'column', children: [
             Box({ position: 'relative', flexDirection: 'column', flexShrink: 0, minWidth: 0, rowGap: 1, children: [...measured, sensor] }),
           ] });
       };
@@ -3343,19 +3477,20 @@ function renderPane($, e, next) {
         if (upper) {
           const oldUpperRows = page.upperBand.rows;
           const frame = page.upperBand;
-          page.captureBandStrip = () => {
-            const oldUpper = oldUpperRows ? frame.compact?.(bodyRows + 1) ?? upper : Box({ height: 0, children: [] });
-            const core = oldUpperRows < bodyRows + 1 ? compactCore?.(bodyRows + 1 - oldUpperRows) ?? originalCore : null;
+          page.captureBandStrip = (coverRows, from) => {
+            const oldUpper = oldUpperRows > from ? frame.compact?.(coverRows, from) ?? upper :
+              Box({ height: oldUpperRows, flexShrink: 0, children: [] });
+            const core = oldUpperRows < coverRows ? compactCore?.(coverRows - oldUpperRows, from - oldUpperRows) ?? originalCore : null;
             return budget.readingStrip(Box({ flexDirection: 'column', rowGap: bandCore ? 0 : 1, children: core ? [oldUpper, core] : [oldUpper] }));
           };
         }
         let sensor;
-        if (measureProcess && lower && !bandCore && !upperSummary && !entries.some(entry => entry.type === 'turnProcessPending')) {
+        if (measureProcess && lower && !bandCore && !entries.some(entry => entry.type === 'turnProcessPending')) {
           const first = entryKey(entries[0]), last = entryKey(entries.at(-1)), upperRows = page.upperBand?.rows;
           const prefix = page.lowerPrefix = priorPrefix?.band === page.lowerBand && priorPrefix.timeline === all &&
             priorPrefix.first === first && priorPrefix.last === last && priorPrefix.upperRows === upperRows ? priorPrefix :
             { first, last, band: page.lowerBand, timeline: all, upperRows, token: ++navigationSequence };
-          sensor = prefixSensor(prefix.token);
+          sensor = laneSensor('prefix', prefix.token);
         }
         const core = upper || sensor ? Box({ ...(sensor ? { position: 'relative' } : {}), flexDirection: 'column-reverse', minWidth: 0,
           rowGap: bandCore ? 0 : 1, children: [contentTimeline, ...(upper ? [upper] : []), ...(sensor ? [sensor] : [])] }) : contentTimeline;
@@ -3370,15 +3505,27 @@ function renderPane($, e, next) {
       const marker = Box({ position: 'absolute', top: 0, left: 0, width: 1, height: 0, overflow: 'hidden',
         children: [Button({ key: exposure.marker, plain: true, label: '·', onPress: () => {} })] });
       const copy = exposure.strip && budget.drawStrip(exposure.strip);
-      const withLayer = content => Box({ position: 'relative', flexDirection: 'column', children: [marker, contentTimeline, Box({ key: `codex_band_${content ? 'reading_strip' : 'positioning'}_${id}`, position: 'absolute',
-        top: 0, left: 0, right: 0, height: bodyRows + 1, overflow: 'hidden', backgroundColor: 'composerSidebarBackground', flexDirection: 'column',
-        children: content ? [Box({ flexDirection: 'column', flexShrink: 0, children: [content] })] : [caption(`codex_band_placement_${id}`, '正在定位历史消息…')] })] });
+      const layer = (content, top = 0) => Box({ key: `codex_band_${top ? 'destination' : content ? 'reading_strip' : 'positioning'}_${id}`, position: 'absolute',
+        top, left: 0, right: 0, height: Math.min(maxBandRows, exposure.coverRows), overflow: 'hidden', backgroundColor: 'composerSidebarBackground', flexDirection: 'column',
+        children: content ? [Box({ flexDirection: 'column', flexShrink: 0, children: [content] })] : [caption(`codex_band_placement_${id}`, '正在定位历史消息…')] });
+      const withLayer = content => Box({ position: 'relative', flexDirection: 'column', children: [marker, contentTimeline, layer(content)] });
       if (copy) {
         const staged = root([withLayer(copy)]);
         // A temporary display-only duplicate may use part of the normal
         // 20k text margin. Check the actual full tree; native text still has
         // a 6k margin, and wire, nodes and depth keep their ordinary limits.
-        if (budget.fits(staged, { ...RENDER_LIMIT, chars: 94000 })) tree = staged;
+        const transferLimit = { ...RENDER_LIMIT, chars: 94000 };
+        if (budget.fits(staged, transferLimit)) tree = staged;
+        else if (exposure.delta > bodyRows + 1 && exposure.extent <= maxBandRows) {
+          // A full transcript plus the reading strip may exceed the host
+          // budget. During the handoff the only visible positions are the
+          // source and destination. Keep the same rows at both coordinates.
+          transferHeight = exposure.extent;
+          const strips = root([Box({ position: 'relative', flexDirection: 'column', flexGrow: 1,
+            children: [marker, layer(budget.drawStrip(exposure.strip), exposure.delta), layer(copy)] })]);
+          if (budget.fits(strips, transferLimit)) tree = strips;
+          else transferHeight = 0;
+        }
       }
       if (!tree) contentTimeline = withLayer(null);
     }
