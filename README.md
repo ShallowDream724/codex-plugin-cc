@@ -4,7 +4,7 @@
 
 仓库：[ShallowDream724/codex-plugin-cc](https://github.com/ShallowDream724/codex-plugin-cc)。本插件的开发、文档与安装入口统一使用默认 **main** 分支。
 
-当前开发版本为 **0.2.0-rc.42**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
+当前开发版本为 **0.2.0-rc.43**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
 
 ## 安装条件
 
@@ -200,7 +200,7 @@ rc.22 不再注册可能被 `cc-plugin-sec-default` 跳过的 `classic.PostToolB
 
 插件的 `agent_id` 属于当前 Claude 会话；跨会话继续时使用原始 Codex `thread_id` 或线程链接。若目标不在当前登记中，可先用 `list_agents` 查当前可用 ID。查找失败并不能证明发生了会话分支，也不代表 Codex 历史丢失；连接超时、错误地址、已清理的代理等原因需要分别判断。
 
-任务已完成也可能仍由另一 Codex 连接持有线程写入锁。此时续接明确返回 `active native writer`，保留原代理和历史；需要原连接释放线程后再重试，插件不会抢锁或另建替代任务。同一 helper 中已经加载的代理直接继续下一轮，无须重复恢复。
+任务已完成时，原 Claude 会话的插件桥接进程可能仍持有线程写入权。另一 Claude 会话用原始线程 ID 续接时，插件会请求处于空闲状态的原桥接进程正常退出，再恢复同一 Codex 线程。若原会话还有活动任务或待投递消息，请等它处理完再重试。用户暂停的代理需在原会话恢复。Codex App 等外部客户端持有的线程需由原客户端释放。续接受阻时保留原历史，不会另建线程或自动重发任务。同一桥接进程已加载的线程可直接继续下一轮。
 
 续接旧对话时，插件会在恢复该线程时通过线程级 `claude_messaging` MCP 补齐缺少的 `notify_parent`、`list_delegations`。原客户端专属动态工具仍需在原客户端使用，接入结果会说明已识别的限制。侧栏里的「最终回复」在所有线程都可用，只控制本轮成功结束时的自动转交。你在侧栏输入的正文和中间过程只出现在 Codex 对话里。
 

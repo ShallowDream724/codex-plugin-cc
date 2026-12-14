@@ -418,108 +418,125 @@ function retainLiveReadingWindow(page, previous) {
   if (!page.hasHistoryBands && oldEnd === previous.total) end = Math.min(all.length, start + RAW_WINDOW_LIMIT);
   page.windowStart = start; page.windowEnd = end; page.windowSize = Math.max(1, end - start);
 }
-const PROCESS_PARALLEL_PAGES = 2;
+const PROCESS_PARALLEL_READS = 2;
+const PROCESS_BATCH_SIZE = 4;
 const PROCESS_CACHE_LIMIT = 16;
-const PROCESS_PREFETCH_ENTRIES = 50;
 function currentProcessPane(id, page) {
   return state.opened && state.selected === id && state.pages.get(id) === page && !state.imagePreview;
 }
-function visibleProcessEntries(page, view) {
-  const geometry = page.scrollGeometry, offset = state.scroll.get(page.agentId);
-  if (!page.hasHistoryBands || view !== page.renderedWindow || !geometry || !Number.isFinite(offset)) return view.entries;
-  const nearby = (band, distance) => band?.timeline === view.timeline && distance <= geometry.bodyRows + band.rows ? band.entries ?? [] : [];
-  return [...nearby(page.upperBand, offset), ...view.entries, ...nearby(page.lowerBand, paneEnd(geometry) - offset)];
+function awaitingProcessLayout(page, view) {
+  if (!page.processInFlight || !page.openTurns?.size) return false;
+  const loading = entry => entry.type === 'turnProcessPending' && page.processPages?.get(entry.pageKey)?.loading;
+  return view.entries.some(loading) || page.lowerBand?.entries?.some(loading);
 }
-function processViewportPages(page, direction = page.processDirection ?? 1) {
+function processViewportPages(page) {
   const view = drawnWindow(page), timeline = page.navigationTimeline ?? page.timeline;
-  const end = view.start + view.entries.length;
-  const mounted = visibleProcessEntries(page, view);
-  const visible = direction < 0 ? mounted : mounted.slice().reverse();
-  const ahead = (direction < 0 ? timeline.slice(Math.max(0, view.start - PROCESS_PREFETCH_ENTRIES), view.start).reverse()
-    : timeline.slice(end, end + PROCESS_PREFETCH_ENTRIES));
+  // The native bands can become the core without a navigation callback. Resolve
+  // them before promotion, and never count warm pages against outstanding work.
+  const band = frame => page.hasHistoryBands && view.timeline && frame?.timeline === view.timeline ? frame.entries : [];
+  const upper = band(page.upperBand), lower = band(page.lowerBand);
   const candidates = new Map();
-  for (const item of [...visible, ...ahead]) {
+  const add = item => {
     const entry = item.fileView?.source ?? item;
-    if (entry.pageKey && !candidates.has(entry.pageKey) && page.openTurns.has(entry.turn_id)) candidates.set(entry.pageKey, entry);
-    if (candidates.size >= PROCESS_CACHE_LIMIT / 2) break;
+    if (!entry.pageKey || candidates.has(entry.pageKey) || !page.openTurns.has(entry.turn_id)) return false;
+    candidates.set(entry.pageKey, entry);
+    return true;
+  };
+  const mounted = [...upper, ...view.entries, ...lower];
+  const backward = page.processDirection < 0;
+  for (const item of backward ? mounted.slice().reverse() : mounted) add(item);
+  for (const step of backward ? [-1, 1] : [1, -1]) {
+    let i = step < 0 ? view.start - upper.length - 1 : view.start + view.entries.length + lower.length;
+    for (let checked = 0, added = 0; checked < 100 && timeline[i] && added < PROCESS_BATCH_SIZE; checked++, i += step) {
+      if (add(timeline[i])) added++;
+    }
   }
-  return candidates;
+  return { candidates, mounted };
 }
-function queueProcessHydration($, id, page) {
+function queueProcessHydration($, id, page, delay = 0) {
   if (page.processHydration || !page.openTurns?.size) return;
   const generation = state.generation;
   const request = {};
   page.processHydration = request;
-  $.clock.after(0, () => {
+  $.clock.after(delay, () => {
     if (page.processHydration !== request) return;
     page.processHydration = null;
     if (state.generation === generation) hydrateVisibleProcess($, id, page);
   });
 }
-function revealCachedProcess($, page) {
-  if (!page.processPages?.size || page.navigationTimeline || page.disclosurePlacement?.running) return;
-  const layoutChanged = visibleProcessEntries(page, drawnWindow(page)).some(item => {
+function revealCachedProcess($, page, mounted) {
+  if (!page.processPages?.size) return;
+  const layoutChanged = mounted.some(item => {
     const entry = item.fileView?.source ?? item;
     if (!entry.pageKey) return false;
     const cached = page.processPages.get(entry.pageKey), hydrated = cached?.records?.has(entry.id);
     return entry.type === 'turnProcessPending' ? hydrated || entry.error !== processPageError(cached) : !hydrated;
   });
   if (!layoutChanged) return;
+  // A promoted strip has an explicit height. Do not clip real content to
+  // the former one-line placeholder when a slow page arrives after a wheel.
+  if (drawnWindow(page).entries.some(entry => entry.type === 'turnProcessPending' && page.processPages.get(entry.pageKey)?.records)) {
+    page.bandCore = null; page.bandTrail = null; page.waitingBand = null;
+  }
   refreshTimeline(page);
-  void invalidate($);
+  void invalidateTailLayout($, page);
 }
-async function loadProcessPage($, id, ref) {
+async function loadProcessPage($, id, ref, neighbors = []) {
   const page = pageFor(id), pages = page.processPages ??= new Map();
   const previous = pages.get(ref.pageKey), generation = state.generation;
-  if (previous?.loading || previous?.records?.has(ref.id) || (page.processInFlight ?? 0) >= PROCESS_PARALLEL_PAGES || !page.openTurns?.has(ref.turn_id)) return;
+  if (previous?.loading || previous?.records?.has(ref.id) || (page.processInFlight ?? 0) >= PROCESS_PARALLEL_READS || !page.openTurns?.has(ref.turn_id)) return;
   const request = { loading: true, turnId: ref.turn_id };
-  pages.set(ref.pageKey, request);
+  const batch = [ref, ...neighbors];
+  for (const item of batch) pages.set(item.pageKey, request);
   page.processInFlight = (page.processInFlight ?? 0) + 1;
   const current = () => state.generation === generation && currentProcessPane(id, page) && page.openTurns.has(ref.turn_id);
-  let settled = false;
   try {
     if (previous?.error && current()) { refreshTimeline(page); await invalidate($); }
     if (!current() || pages.get(ref.pageKey) !== request) return;
-    const result = await bridge($, 'ui_history', { target: id, process_page: ref.locator });
+    const result = await bridge($, 'ui_history', { target: id, process_page: ref.locator,
+      ...(neighbors.length ? { process_neighbors: neighbors.map(item => item.locator) } : {}) });
     if (!current() || pages.get(ref.pageKey) !== request) return;
     if (!Array.isArray(result.entries)) throw new Error(failureText(result));
-    const records = new Map(result.entries.map(entry => [entry.id, { ...entry, pageKey: ref.pageKey }]));
-    if (!(ref.processIds ?? [ref.id]).every(itemId => records.has(itemId))) throw new Error('历史记录位置已变更');
-    pages.delete(ref.pageKey);
-    pages.set(ref.pageKey, { records, turnId: ref.turn_id });
-    settled = true;
+    for (const [index, item] of batch.entries()) {
+      const entries = index ? result.neighbors?.[index - 1]?.entries : result.entries;
+      if (!Array.isArray(entries) || pages.get(item.pageKey) !== request) break;
+      const records = new Map(entries.map(entry => [entry.id, { ...entry, pageKey: item.pageKey }]));
+      if (!(item.processIds ?? [item.id]).every(itemId => records.has(itemId))) {
+        if (index) break;
+        throw new Error('历史记录位置已变更');
+      }
+      pages.delete(item.pageKey);
+      pages.set(item.pageKey, { records, turnId: item.turn_id });
+    }
   } catch (error) {
     if (current() && pages.get(ref.pageKey) === request) {
       pages.set(ref.pageKey, { error: failureText(error), turnId: ref.turn_id });
-      settled = true;
     }
   } finally {
     page.processInFlight--;
-    if (pages.get(ref.pageKey) === request) pages.delete(ref.pageKey);
-    if (settled && current()) {
-      if (pages.size > PROCESS_CACHE_LIMIT) {
-        const keep = processViewportPages(page);
-        for (const [key, value] of pages) {
-          if (pages.size <= PROCESS_CACHE_LIMIT) break;
-          if (value.loading || key === ref.pageKey || keep.has(key)) continue;
-          pages.delete(key);
-        }
-      }
-      revealCachedProcess($, page);
+    // A legacy helper or a large page may return just the first result.
+    for (const item of batch) if (pages.get(item.pageKey) === request) pages.delete(item.pageKey);
+    if (!page.processInFlight && current() && !page.navigationTimeline && !page.disclosurePlacement?.running && !page.bandExposure) {
+      revealCachedProcess($, page, processViewportPages(page).mounted);
     }
-    if (currentProcessPane(id, page)) queueProcessHydration($, id, page);
+    if (currentProcessPane(id, page)) queueProcessHydration($, id, page, 12);
   }
 }
 function hydrateVisibleProcess($, id, page) {
-  if (!currentProcessPane(id, page) || !page.openTurns?.size || page.disclosurePlacement?.running) return;
-  revealCachedProcess($, page);
-  if (page.navigating || page.navigationRequest) return;
-  let slots = PROCESS_PARALLEL_PAGES - (page.processInFlight ?? 0);
-  if (slots <= 0) return;
-  for (const [key, entry] of processViewportPages(page)) {
-    if (entry.type !== 'turnProcessPending' || page.processPages?.has(key)) continue;
-    slots--; void loadProcessPage($, id, entry);
-    if (!slots) break;
+  if (!currentProcessPane(id, page) || !page.openTurns?.size || page.disclosurePlacement?.running ||
+      page.navigating || page.navigationRequest || page.bandExposure) return;
+  const { candidates, mounted } = processViewportPages(page);
+  const pages = page.processPages ??= new Map();
+  for (const [key, value] of pages) {
+    if (pages.size <= PROCESS_CACHE_LIMIT) break;
+    if (!value.loading && !candidates.has(key)) pages.delete(key);
+  }
+  revealCachedProcess($, page, mounted);
+  const pending = [...candidates.values()].filter(entry => entry.type === 'turnProcessPending' && !pages.has(entry.pageKey));
+  for (let i = 0; i < pending.length && (page.processInFlight ?? 0) < PROCESS_PARALLEL_READS;) {
+    const first = pending[i++], neighbors = [];
+    while (neighbors.length < PROCESS_BATCH_SIZE - 1 && pending[i]?.turn_id === first.turn_id) neighbors.push(pending[i++]);
+    void loadProcessPage($, id, first, neighbors);
   }
 }
 async function placeDisclosure($, id, page, { key, entry, generation, geometry, keepHeight = false, inline = false }, apply) {
@@ -742,11 +759,14 @@ function promoteUpperBand(page, e) {
       e.offset + e.bodyRows + 1 > band.rows || band.timeline !== all) return false;
   const first = band.groups[0], last = band.groups.at(-1);
   if (first.start <= 0 || last.end > drawnWindow(page).start) return false;
-  // The whole viewport lies in this measured band. Keep that exact native
-  // height and bottom alignment as the new core. Its next older neighbour
-  // first mounts at zero height, leaving the old first pixel where it was.
-  page.bandCore = { first: first.key, last: last.key, rows: band.rows,
+  // A restored upper strip can reserve more height than its current rows.
+  // Pass that slack to the preceding records instead of baking a blank
+  // prefix into the new core. Their combined native height stays unchanged.
+  const spare = band.rows - band.naturalRows;
+  page.bandCore = { first: first.key, last: last.key, lastItem: entryKey(band.entries.at(-1)), rows: band.naturalRows,
+    ...(spare > 0 ? { prefixRows: spare } : {}),
     partRows: band.partRows?.slice(), naturalRows: band.naturalRows, partCounts: band.partCounts?.slice() };
+  page.bandTrail = null;
   page.windowStart = first.start; page.windowEnd = last.end;
   page.windowSize = last.end - first.start;
   page.renderedWindow = null; page.renderedGroups = band.groups;
@@ -755,12 +775,22 @@ function promoteUpperBand(page, e) {
   return true;
 }
 function promoteLowerBand(page, e) {
-  const core = page.bandCore, band = page.lowerBand, all = page.timeline;
-  if (!core || !band?.open || !band.naturalRows || band.timeline !== all ||
+  const band = page.lowerBand, all = page.timeline;
+  if (!band?.open || !band.naturalRows || band.rows < band.naturalRows || band.pending || band.timeline !== all ||
       paneEnd(e) - e.offset + e.bodyRows + 1 > band.rows) return false;
   const first = band.groups[0], last = band.groups.at(-1);
   if (!first || last.end >= all.length) return false;
-  const prefixRows = (page.upperBand?.rows ?? 0) + core.rows + bandSeamRows;
+  let core = page.bandCore, prefixRows;
+  if (core) prefixRows = (page.upperBand?.rows ?? 0) + core.rows + bandSeamRows;
+  else {
+    // Opening a long turn can put the reader directly in a natural-height
+    // core. Use its measured prefix instead of forcing a masked reflow at
+    // every subsequent lower edge. Reverse travel restores the natural core.
+    const prefix = page.lowerPrefix;
+    if (!prefix?.rows || prefix.band !== band || prefix.timeline !== all || prefix.upperRows !== page.upperBand?.rows) return false;
+    core = { first: prefix.first, last: prefix.last, natural: true };
+    prefixRows = prefix.rows + bandSeamRows;
+  }
   if (prefixRows > maxBandRows) return false;
   const remember = frame => frame && { seam: frame.seam, columns: frame.columns, bodyRows: frame.bodyRows,
     rows: frame.rows, open: frame.open, token: ++navigationSequence };
@@ -769,7 +799,7 @@ function promoteLowerBand(page, e) {
   // Every component before this band has an explicit native height. Reuse
   // their real measured extent as the prefix for the next window. The older
   // window stays in the trail and is restored on approach from this side.
-  page.bandCore = { first: first.key, last: last.key, rows: band.rows, align: 'start', prefixRows };
+  page.bandCore = { first: first.key, last: last.key, lastItem: entryKey(band.entries.at(-1)), rows: band.rows, align: 'start', prefixRows };
   page.windowStart = first.start; page.windowEnd = last.end; page.windowSize = last.end - first.start;
   page.renderedWindow = null; page.renderedGroups = band.groups;
   page.upperBand = null; page.lowerBand = null; page.bandIntent = 1;
@@ -784,9 +814,9 @@ function restoreBandOnApproach(page, e) {
     step = trail.pop(); core = step.core;
   }
   if (!step) return false;
-  const start = all.findIndex(entry => entryKey(entry) === core.first), last = all.findIndex(entry => entryKey(entry) === core.last);
+  const start = all.findIndex(entry => entryKey(entry) === core.first), last = all.findIndex(entry => entryKey(entry) === (core.lastItem ?? core.last));
   if (start < 0 || last < start) { trail.length = 0; return false; }
-  page.bandCore = core; page.upperBand = step.upper; page.lowerBand = step.lower;
+  page.bandCore = core.natural ? null : core; page.upperBand = step.upper; page.lowerBand = step.lower;
   page.windowStart = start; page.windowEnd = last + 1; page.windowSize = last - start + 1;
   page.renderedWindow = null; page.renderedGroups = null; page.bandIntent = -1;
   return true;
@@ -860,6 +890,7 @@ async function placeExposedBand($, id, page, token) {
       if (!exposure.placed) exposure.frame.rows = exposure.rows;
       page.bandExposure = null; page.historyApproach = 0;
       await invalidate($);
+      queueProcessHydration($, id, page);
       if (!exposure.placed) void requestHistoryNavigation($, id, -1);
     }
   }
@@ -881,30 +912,40 @@ function requestTail($, id, placement = null) {
   const page = pageFor(id);
   const pending = page.tailRequest;
   if (placement || !pending || pending.generation !== state.generation || pending.scrollGeneration !== page.scrollGeneration) {
-    page.tailRequest = { token: ++navigationSequence, attempt: 0, generation: state.generation, scrollGeneration: page.scrollGeneration, placement,
+    page.tailRequest = { token: ++navigationSequence, attempt: 0, layoutRevision: 0, generation: state.generation, scrollGeneration: page.scrollGeneration, placement,
       before: { ...page.scrollGeometry, offset: state.scroll.get(id) } };
     page.tailMarkerToken = page.tailRequest.token;
-  } else if (!pending.running) pending.attempt++;
+  } else {
+    if (page.surface === 'desktop') pending.layoutRevision++;
+    if (!pending.running) pending.attempt++;
+  }
+  return invalidate($);
+}
+function invalidateTailLayout($, page) {
+  // A background repaint can extend the pane without a native scroll event.
+  if (page.surface === 'desktop' && page.followTail && !page.windowAnchor && !page.navigating &&
+      !page.navigationRequest && !page.scroller?.pending && !state.opening && !state.imagePreview && !state.restoringPreview) {
+    return requestTail($, page.agentId);
+  }
   return invalidate($);
 }
 async function revealTail($, id, token, paintedFrame) {
   const page = pageFor(id), request = page.tailRequest;
   if (!request || request.token !== token) return;
   const desktop = page.surface === 'desktop', jump = desktop && request.placement === 'jump';
-  if (paintedFrame !== undefined) {
-    if (jump) {
-      if (request.frame?.token === paintedFrame) request.frame.painted = true;
-      else return;
-    } else request.painted = true;
+  if (desktop && paintedFrame) {
+    if (request.frame?.token !== paintedFrame) return;
+    request.frame.painted = true;
   }
   if (request.running) return;
   const current = () => state.opened && state.selected === id && state.pages.get(id) === page && page.tailRequest === request &&
     request.generation === state.generation && request.scrollGeneration === page.scrollGeneration &&
     page.followTail && !state.imagePreview;
   request.running = true;
+  const startingRevision = request.layoutRevision;
   const desktopDelays = [0, 32, 64, 128, 256, 512, 512];
   const delays = desktop ? desktopDelays : [0, 32, 64, 128];
-  const currentFrame = frame => !jump || frame && frame === request.frame && frame.timeline === page.timeline;
+  const currentFrame = frame => !desktop || frame && frame === request.frame && frame.timeline === page.timeline && frame.layoutRevision === request.layoutRevision;
   const newestDrawn = frame => currentFrame(frame) && reachesTail(page, page.renderedWindow);
   const beforeMove = event => Math.max(0, Math.min(paneEnd(event), event.offset - event.by));
   const geometry = (event, offset) => ({ contentRows: event.contentRows, bodyRows: event.bodyRows, offset });
@@ -920,7 +961,7 @@ async function revealTail($, id, token, paintedFrame) {
     if (valid() && (probeOnly ? result?.deny === probeDenial : !result?.deny)) return sample;
   };
   const measureMarker = frame => readGeometry({ to: { key: tailKey(id, frame?.token ?? page.tailMarkerToken) }, block: 'end' }, frame, desktop);
-  let ready = false, readyFrame;
+  let ready = false, readyFrame, finished = false;
   try {
     for (const [attempt, delay] of delays.entries()) {
       if (delay) await new Promise(resolve => $.clock.after(delay, resolve));
@@ -930,17 +971,17 @@ async function revealTail($, id, token, paintedFrame) {
       const frame = request.frame;
       const measured = await measureMarker(frame);
       if (!current()) break;
-      const previous = jump ? frame?.sample : request.sample;
+      const previous = desktop ? frame?.sample : request.sample;
       const stable = measured && samePaneGeometry(previous, measured);
       if (measured) {
         request.sample = measured;
-        if (jump) frame.sample = measured;
+        if (desktop) frame.sample = measured;
       }
       if (!desktop) {
         if (delay >= 64 && stable) break;
         continue;
       }
-      const painted = jump ? frame?.painted : request.painted;
+      const painted = frame?.painted;
       if (newestDrawn(frame) && (stable || measured && attempt === delays.length - 1 || painted && delay >= 64)) {
         ready = true;
         readyFrame = frame;
@@ -964,7 +1005,7 @@ async function revealTail($, id, token, paintedFrame) {
       }
       const frame = request.frame;
       if (!current() || !newestDrawn(frame)) continue;
-      if (jump && frame !== readyFrame && !frame.painted) {
+      if (frame !== readyFrame && !frame.painted) {
         const measured = await measureMarker(frame);
         if (!current() || !newestDrawn(frame)) continue;
         if (!measured && !frame.painted) {
@@ -1007,11 +1048,16 @@ async function revealTail($, id, token, paintedFrame) {
       }
       page.nativeFollowing = true;
       page.jumpSettledAt = jump ? Date.now() : undefined;
+      finished = true;
       break;
     }
   } finally {
     if (page.tailRequest === request) {
-      page.tailRequest = null;
+      if (!finished && current() && request.layoutRevision !== startingRevision) {
+        // A layout update near the end of the retry window needs its own paint.
+        request.running = false;
+        request.attempt++;
+      } else page.tailRequest = null;
       if (state.opened && state.selected === id && state.generation === request.generation) await invalidate($);
     }
   }
@@ -1050,13 +1096,20 @@ async function requestHistoryNavigation($, id, direction, automatic = false) {
       page.navigationRequest = null;
       if (page.edgeGesture) page.edgeGesture.settled = true;
       if (request.resumeTail && page.scrollGeneration === request.scrollGeneration) page.followTail = true;
+      queueProcessHydration($, id, page);
     } else {
       request.ready = true;
       request.attempt = 0;
       request.retryAt = Date.now() + 350;
       // Desktop may discard the one surface post during a remount. Redraw
       // the same token; only its first registered dispatch can claim it.
-      $.clock.after(400, () => { if (current()) retryNavigationPost($, request); });
+      let retries = 0;
+      const retryPaint = () => {
+        if (!current()) return;
+        retryNavigationPost($, request);
+        if (++retries < 3) $.clock.after(850, retryPaint);
+      };
+      $.clock.after(400, retryPaint);
     }
     await invalidate($);
   };
@@ -1125,6 +1178,13 @@ async function resizeWindow($, id, page, owner) {
     page.historyBlockedNavigation = null;
     if (page.surface === 'desktop') page.historyPositionedAt = Date.now();
     if (page.edgeGesture) page.edgeGesture.offset = after.offset;
+    // Wheel displacement during the swap can exhaust the new buffer too.
+    // Re-arm only a measured, still-clamped edge, never the original gesture.
+    if (page.hasHistoryBands && Math.sign(owner.movement) === owner.direction &&
+        (above ? after.offset <= 1 : atPaneBottom(after.offset, after.contentRows, after.bodyRows, 'desktop'))) {
+      page.historyApproach = owner.direction;
+      page.edgeGesture = null;
+    }
     if (anchored && page.surface === 'desktop' && !page.synchronousFileLayout) {
       page.readingAnchor = { key: measurementKey(), distance: after.offset - after.anchorOffset + owner.movement - (after.movement ?? 0),
         block: after.block, anchorOffset: after.anchorOffset, movement: 0, contentRows: after.contentRows, bodyRows: after.bodyRows, sizes: new Map() };
@@ -1687,7 +1747,10 @@ async function chooseAttachments($, id, source = 'file') {
           if (state.opened && state.selected === id && state.generation === gen) {
             // The owning edge request paints loading and readiness once. A
             // cursor containing only folded operations has nothing to redraw.
-            if (!navigation || page.navigationRequest !== navigation) await invalidate($);
+            if (!navigation || page.navigationRequest !== navigation) {
+              if (changed) await invalidateTailLayout($, page);
+              else await invalidate($);
+            }
             if (loaded) queueHistoryPrefetch($, id);
             if (continueHistory && !page.navigationRequest && !page.navigating && page.scrollGeneration === scrollGen) $.clock.after(0, () => history($, id));
           }
@@ -1993,9 +2056,12 @@ export function registerUI(on) {
     const sameGesture = desktop && gesture && direction === gesture.direction && (!gesture.settled || now - gesture.lastAt < desktopWheelQuietMs);
     if (desktop && direction && Math.abs(originOffset - viewportOffset) > 2 && (!samePaneGeometry(oldGeometry, e) || !movement)) {
       const obsolete = page.obsoleteScroll;
-      const repeated = obsolete?.offset === e.offset && obsolete.by === e.by && samePaneGeometry(obsolete, e);
+      // Keep suppressing inertia from a replaced window only within one
+      // physical burst. A later visit to a clamped edge can be identical.
+      const repeated = obsolete?.offset === e.offset && obsolete.by === e.by && samePaneGeometry(obsolete, e)
+        && now - obsolete.at < desktopWheelQuietMs;
       if (repeated || anchor?.measuring || now - (page.historyPositionedAt ?? -Infinity) < desktopWheelQuietMs) {
-        page.obsoleteScroll = { ...geometry, offset: e.offset, by: e.by };
+        page.obsoleteScroll = { ...geometry, offset: e.offset, by: e.by, at: now };
         return next({ ...e, offset: viewportOffset });
       }
     }
@@ -2004,7 +2070,8 @@ export function registerUI(on) {
     if (desktop && direction && direction === pendingDirection) retryNavigationPost($, page.navigationRequest);
     if (desktop && pendingDirection && direction === -pendingDirection && !movement) return next({ ...e, offset: viewportOffset });
     const anchorLayoutChanged = anchor && !samePaneGeometry(anchor, e);
-    if (anchorLayoutChanged && !movement) {
+    if (anchorLayoutChanged && !movement && !(direction > 0 && page.hasHistoryBands &&
+        atPaneBottom(e.offset, e.contentRows, e.bodyRows, 'desktop') && !reachesTail(page, drawnWindow(page)))) {
       // The prefix's size report accounts for layout-driven movement. Keep
       // the measured geometry so a wheel that arrives first can coexist with it.
       return next(e);
@@ -2133,10 +2200,15 @@ export function registerUI(on) {
       if (page.hasHistoryBands && direction < 0 && restoreBandOnApproach(page, e)) {
         void invalidate($); return next(e);
       }
+      // Several pending pages can fit on one line each. Moving the whole
+      // window past them would skip the steps the reader just expanded.
+      if (page.hasHistoryBands && later && awaitingProcessLayout(page, view)) return next(e);
       if (page.hasHistoryBands && later && promoteLowerBand(page, e)) {
         void invalidate($); return next(e);
       }
-      if (page.hasHistoryBands && earlier && promoteUpperBand(page, e)) {
+      const spare = page.upperBand?.naturalRows ? page.upperBand.rows - page.upperBand.naturalRows : 0;
+      const approachingGap = direction < 0 && spare > 0 && e.offset <= spare + 2 * e.bodyRows;
+      if (page.hasHistoryBands && (earlier || approachingGap) && promoteUpperBand(page, e)) {
         if (atEdge) waitForUpperBand($, id, page);
         void invalidate($);
         return next(e);
@@ -2246,6 +2318,11 @@ export function registerUI(on) {
     }
     if (e.data?.action === 'history-band-size') {
       const page = pageFor(state.selected);
+      if (e.element === `codex_band_size_${state.selected}_prefix`) {
+        const prefix = page.lowerPrefix;
+        if (prefix && prefix.token === e.data.key && Number.isSafeInteger(e.data.rows) && e.data.rows > 0) prefix.rows = e.data.rows;
+        return {};
+      }
       const upper = e.element === `codex_band_size_${state.selected}_above`;
       const lower = e.element === `codex_band_size_${state.selected}_below`;
       const frame = upper ? page.upperBand : lower ? page.lowerBand : null;
@@ -2258,12 +2335,12 @@ export function registerUI(on) {
           page.waitingBand = null;
           page.resumeOnBandSize = false;
           if (page.bandExposure?.frame === frame) page.bandExposure = null;
-          await invalidate($);
+          await invalidateTailLayout($, page);
           return {};
         }
         frame.naturalRows = e.data.rows;
         if (lower && frame.open && frame.rows !== frame.naturalRows + 1) {
-          frame.rows = frame.naturalRows + 1; await invalidate($);
+          frame.rows = frame.naturalRows + 1; await invalidateTailLayout($, page);
         }
         if (upper && page.resumeOnBandSize) {
           page.resumeOnBandSize = false;
@@ -2276,7 +2353,7 @@ export function registerUI(on) {
         }
         if (upper && page.followTail && !page.navigationOwner && !page.navigationRequest) {
           const rows = frame.naturalRows;
-          if (rows > frame.rows) { frame.rows = rows; await invalidate($); }
+          if (rows > frame.rows) { frame.rows = rows; await invalidateTailLayout($, page); }
           if (page.primeHistoryPages > 0 && frame.groups?.[0]?.start === 0 && page.cursor && !page.historyLoading && !page.historyError) {
             page.primeHistoryPages--; void history($, state.selected);
           }
@@ -2919,9 +2996,10 @@ function renderPane($, e, next) {
     const timeline = rows => Box({ key: `codex_timeline_${id}`, flexDirection: 'column', rowGap: e.surface === 'desktop' ? 1 : 'md', minWidth: 0, ...(fillPane ? { flexGrow: 1 } : {}), children: rows });
     const exposure = page.bandExposure;
     const tailRequest = page.tailRequest;
-    if (e.surface === 'desktop' && tailRequest?.placement === 'jump' && tailRequest.frame?.timeline !== page.timeline) {
+    if (e.surface === 'desktop' && tailRequest &&
+        (tailRequest.frame?.timeline !== page.timeline || tailRequest.frame?.layoutRevision !== tailRequest.layoutRevision)) {
       page.tailMarkerToken = tailRequest.frame ? ++navigationSequence : tailRequest.token;
-      tailRequest.frame = { token: page.tailMarkerToken, timeline: page.timeline };
+      tailRequest.frame = { token: page.tailMarkerToken, timeline: page.timeline, layoutRevision: tailRequest.layoutRevision };
     }
     const navigationProps = { token: page.navigationRequest?.ready ? page.navigationRequest.token : 0, attempt: page.navigationRequest?.attempt || 0,
       tailToken: tailRequest?.token || 0, tailAttempt: tailRequest?.attempt || 0, tailFrame: tailRequest?.frame?.token || 0,
@@ -2969,7 +3047,8 @@ function renderPane($, e, next) {
         if (page.historyApproach === -1 && hasEarlier && scroll.offset === 0) boundaryDirection = -1;
         if (page.historyApproach === 1 && hasLater && atPaneBottom(scroll.offset, contentRows, bodyRows, 'desktop')) boundaryDirection = 1;
       }
-      const edgeDirection = !canRequest ? 0 : boundaryDirection || (short && (fillDirection < 0 ? hasEarlier : hasLater) ? fillDirection : 0);
+      const requestedDirection = boundaryDirection || (short && (fillDirection < 0 ? hasEarlier : hasLater) ? fillDirection : 0);
+      const edgeDirection = !canRequest || requestedDirection > 0 && useBands && awaitingProcessLayout(page, view) ? 0 : requestedDirection;
       const edgeToken = !reserving && edgeDirection ? JSON.stringify([state.generation, id, page.scrollGeneration, edgeDirection, view.start, entries.length, view.total, page.historyPage ?? 0]) : '';
       if (!reserving) {
         if (boundaryDirection && edgeDirection) page.boundary = { token: edgeToken, offset };
@@ -2996,12 +3075,12 @@ function renderPane($, e, next) {
       for (const boundary of [page.adding?.start, page.adding?.end]) if (boundary > candidateStart && boundary < candidateEnd) boundaries.add(boundary);
     }
     const cuts = [...boundaries].sort((a, b) => a - b), groups = [];
+    const coreEntries = useBands ? Math.floor(RAW_WINDOW_LIMIT * 0.7) : RAW_WINDOW_LIMIT;
     for (let index = 0; index + 1 < cuts.length; index++) {
       let start = cuts[index];
       for (const group of groupEntries(entries.slice(start - candidateStart, cuts[index + 1] - candidateStart))) {
-        // A long consecutive run can fill the raw window as one folded
-        // group. Leave room for at least one overlapping group on a shift.
-        const groupLimit = RAW_WINDOW_LIMIT - 1;
+        // A shift needs both the retained group and its immediate neighbour.
+        const groupLimit = useBands ? Math.floor(coreEntries / 2) : RAW_WINDOW_LIMIT - 1;
         for (let index = 0; index < group.items.length; index += groupLimit) {
           const items = group.items.length <= groupLimit ? group.items : group.items.slice(index, index + groupLimit);
           const end = start + items.length;
@@ -3017,6 +3096,12 @@ function renderPane($, e, next) {
     const decorations = [markerGroup(maxToken, markerBudgetKey, []), ...(canWatchSize ? [
       prefixBox('timeline', 1, [], markerBudgetKey, maxToken), prefixBox('file', 0, [], markerBudgetKey, maxToken),
     ] : [])];
+    const measureProcess = useBands && !page.followTail && !page.adding && page.openTurns?.size;
+    const prefixSensor = token => Box({ position: 'absolute', left: 0, top: 0, bottom: 0, width: 0, overflow: 'hidden', children: [
+      Client({ key: `codex_band_size_${id}_prefix`, module: './history-size.js', width: 1, height: '100%',
+        props: { key: token, band: true, contentRows: Math.max(bodyRows, page.scrollGeometry?.contentRows || 0) } }),
+    ] });
+    if (measureProcess) decorations.push(prefixSensor(maxToken));
     const measuredShell = budget.cost(root([timeline(decorations)], e.props?.scroll, true));
     const spinnerCost = budget.cost(historySpinner);
     // Only one inline copy notice can be active. The shell's text slack
@@ -3042,7 +3127,7 @@ function renderPane($, e, next) {
       const first = groups.find(group => group.key === page.disclosurePrefix.first);
       if (first && first.start <= anchor) retained = { start: first.start, end: anchor + 1 };
     }
-    const maxCoreEntries = useBands ? Math.min(Math.floor(RAW_WINDOW_LIMIT * 0.7), RAW_WINDOW_LIMIT - (heldUpper?.count ?? 0)) : RAW_WINDOW_LIMIT;
+    const maxCoreEntries = Math.min(coreEntries, RAW_WINDOW_LIMIT - (heldUpper?.count ?? 0));
     const plan = planHistoryWindow({ groups, renderGroup, retained, direction: page.adding?.direction ?? (retained || !page.followTail ? 1 : -1), anchor: anchor >= 0 ? anchor : undefined, shellCost, limit: coreLimit, maxEntries: maxCoreEntries, shift: !!page.adding });
     // Expanding several retained groups can increase their combined cost. Keep
     // every retained boundary and apply the existing content pager to the
@@ -3130,6 +3215,8 @@ function renderPane($, e, next) {
       };
     }
     page.hasHistoryBands = useBands;
+    const priorPrefix = page.lowerPrefix;
+    page.lowerPrefix = null;
     page.captureBandStrip = null;
     page.bandCanMerge = false;
     if (!useBands || (!hasEarlier && !upperSummary) || !selectedGroups.length) page.upperBand = null;
@@ -3177,8 +3264,9 @@ function renderPane($, e, next) {
         frame.cost = historyWindowCost({ chars: 0, wireChars: 0, nodes: 0, depth: 0 }, mounted);
         if (!mounted.length) { page[scope] = null; return null; }
         const frontier = upper ? mounted[0].key : mounted.at(-1).key;
-        if (frame.frontier !== frontier) {
-          frame.frontier = frontier; frame.token = ++navigationSequence; frame.naturalRows = null;
+        const pending = mounted.filter(group => group.group.type === 'turnProcessPending').length;
+        if (frame.frontier !== frontier || frame.pending !== pending) {
+          frame.frontier = frontier; frame.pending = pending; frame.token = ++navigationSequence; frame.naturalRows = null;
         }
         const cells = [];
         for (const group of mounted) {
@@ -3198,7 +3286,12 @@ function renderPane($, e, next) {
         const messagePadding = mounted.filter(group => ['agentMessage', 'plan', 'userMessage', 'parentMessage', 'directUserMessage'].includes(group.group.type)).length;
         // Growing the lane below a stationary reader does not move their
         // prefix. Let its first size report expose those rows before a wheel.
-        if (!upper && (!page.followTail && !page.adding || bandCore?.align === 'start')) frame.open = true;
+        if (!upper && (!page.followTail && !page.adding || bandCore?.align === 'start')) {
+          frame.open = true;
+          // Size can arrive during the masked shift, before the lane opens.
+          // A stable native region sends no second size event on reveal.
+          if (frame.naturalRows) frame.rows = frame.naturalRows + 1;
+        }
         frame.rows ??= upper && bandCore ? bandCore.prefixRows ?? 0 : Math.min(bodyRows * 2, Math.max(1, Math.floor(gapRows + messagePadding)));
         if (upper) page.bandCanMerge = true;
         const name = upper ? 'above' : 'below';
@@ -3256,7 +3349,16 @@ function renderPane($, e, next) {
             return budget.readingStrip(Box({ flexDirection: 'column', rowGap: bandCore ? 0 : 1, children: core ? [oldUpper, core] : [oldUpper] }));
           };
         }
-        const core = upper ? Box({ flexDirection: 'column-reverse', minWidth: 0, rowGap: bandCore ? 0 : 1, children: [contentTimeline, upper] }) : contentTimeline;
+        let sensor;
+        if (measureProcess && lower && !bandCore && !upperSummary && !entries.some(entry => entry.type === 'turnProcessPending')) {
+          const first = entryKey(entries[0]), last = entryKey(entries.at(-1)), upperRows = page.upperBand?.rows;
+          const prefix = page.lowerPrefix = priorPrefix?.band === page.lowerBand && priorPrefix.timeline === all &&
+            priorPrefix.first === first && priorPrefix.last === last && priorPrefix.upperRows === upperRows ? priorPrefix :
+            { first, last, band: page.lowerBand, timeline: all, upperRows, token: ++navigationSequence };
+          sensor = prefixSensor(prefix.token);
+        }
+        const core = upper || sensor ? Box({ ...(sensor ? { position: 'relative' } : {}), flexDirection: 'column-reverse', minWidth: 0,
+          rowGap: bandCore ? 0 : 1, children: [contentTimeline, ...(upper ? [upper] : []), ...(sensor ? [sensor] : [])] }) : contentTimeline;
         contentTimeline = lower ? Box({ flexDirection: 'column', minWidth: 0, rowGap: 1, children: [core, lower] }) : core;
       }
     }

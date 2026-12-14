@@ -25,12 +25,18 @@ const AGENT_LIMIT = 32;
 const INLINE_CACHE_LIMIT = 64;
 const PREVIEW_BUDGET = 8192;
 const HISTORY_REQUEST_LIMIT = 80;
+const PROCESS_NEIGHBOR_LIMIT = 3;
+// Bridge payload only. The UI plans a separate, smaller native render window.
+const PROCESS_BATCH_CHARACTER_BUDGET = 256000;
 const REVISION_CURSOR = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:)([1-9]\d*)$/;
 const METADATA_CONCURRENCY = 4;
 const METADATA_TIMEOUT_MS = 800;
 const METADATA_RETRY_MS = 30000;
 const nativeTimeMs = value => Number.isFinite(value) && value > 0 && Number.isSafeInteger(value * 1000) ? value * 1000 : null;
 const timestamp = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
+const validProcessPage = page => page && typeof page.turn_id === 'string' && page.turn_id &&
+  Number.isInteger(page.limit) && page.limit >= 1 && page.limit <= 50 &&
+  (page.cursor == null || (typeof page.cursor === 'string' && page.cursor.length > 0));
 const BINARY = /^(?:base64|imageData|image_data|b64_json)$/i;
 // This is a presentation projection only: it never changes the model's input or
 // native history. Account for keys, values, depth and element count together.
@@ -638,18 +644,44 @@ export class ActivityStore {
     }
     return page;
   }
-  async history({ target, cursor, limit = 30, character_budget: characterBudget, fold_turns: foldTurns = false, process_page: processPage,
+  async readProcessPage(agent, { turn_id: turnId, cursor, limit }) {
+    const result = await this.itemPage(agent, turnId, cursor, limit);
+    if ((result.data?.length ?? 0) > limit) throw new Error('Native history page exceeded its requested limit.');
+    const entries = (result.data ?? []).filter(record => (!record.turnId || record.turnId === turnId) && visible(record.item))
+      .map(record => this.projectRecord(record, agent, turnId));
+    return { entries: orderWaits(entries.reverse()) };
+  }
+  async history({ target, cursor, limit = 30, character_budget: characterBudget, fold_turns: foldTurns = false, process_page: processPage, process_neighbors: processNeighbors,
     request_budget: requestBudget = HISTORY_REQUEST_LIMIT } = {}) {
     const agent = this.find(target);
     if (!Number.isInteger(requestBudget) || requestBudget < 1 || requestBudget > HISTORY_REQUEST_LIMIT) throw new TypeError(`request_budget must be between 1 and ${HISTORY_REQUEST_LIMIT}.`);
     if (processPage !== undefined) {
-      if (!processPage || typeof processPage.turn_id !== 'string' || !processPage.turn_id || !Number.isInteger(processPage.limit) || processPage.limit < 1 || processPage.limit > 50 ||
-          (processPage.cursor != null && (typeof processPage.cursor !== 'string' || !processPage.cursor))) throw new TypeError('Invalid turn process page.');
-      const result = await this.itemPage(agent, processPage.turn_id, processPage.cursor, processPage.limit);
-      if ((result.data?.length ?? 0) > processPage.limit) throw new Error('Native history page exceeded its requested limit.');
-      const entries = (result.data ?? []).filter(record => (!record.turnId || record.turnId === processPage.turn_id) && visible(record.item)).map(record => this.projectRecord(record, agent, processPage.turn_id));
-      return { entries: orderWaits(entries.reverse()) };
+      if (!validProcessPage(processPage)) throw new TypeError('Invalid turn process page.');
+      if (processNeighbors !== undefined) {
+        if (!Array.isArray(processNeighbors) || processNeighbors.length > PROCESS_NEIGHBOR_LIMIT ||
+            !processNeighbors.every(page => validProcessPage(page) && page.turn_id === processPage.turn_id)) {
+          throw new TypeError('Invalid turn process neighbors.');
+        }
+        const locators = [processPage, ...processNeighbors].map(page => JSON.stringify([page.cursor ?? null, page.limit]));
+        if (new Set(locators).size !== locators.length) throw new TypeError('Duplicate turn process page.');
+      }
+      const result = await this.readProcessPage(agent, processPage);
+      if (processNeighbors === undefined) return result;
+      const batch = { ...result, neighbors: [] };
+      let remaining = PROCESS_BATCH_CHARACTER_BUDGET - JSON.stringify(batch).length;
+      // Preserve the anchor even when its preview fills the whole budget. A
+      // failed or oversized neighbor ends the contiguous prefix immediately.
+      for (const neighbor of processNeighbors.slice(0, requestBudget - 1)) {
+        if (remaining <= 0) break;
+        let page;
+        try { page = await this.readProcessPage(agent, neighbor); } catch { break; }
+        remaining -= JSON.stringify(page).length + Number(batch.neighbors.length > 0);
+        if (remaining < 0) break;
+        batch.neighbors.push(page);
+      }
+      return batch;
     }
+    if (processNeighbors !== undefined) throw new TypeError('Turn process neighbors require a primary page.');
     if (characterBudget !== undefined && (!Number.isInteger(characterBudget) || characterBudget < 16000 || characterBudget > 100000)) throw new TypeError('character_budget must be between 16000 and 100000.');
     const maxLimit = characterBudget === undefined ? 50 : 400;
     if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) throw new TypeError(`limit must be between 1 and ${maxLimit}.`);

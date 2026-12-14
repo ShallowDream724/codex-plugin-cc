@@ -327,6 +327,65 @@ test('history uses owned native thread and bounded deferred pages', async () => 
   assert.equal(second.next_offset, null);
 });
 
+test('process batches preserve their primary page and return only an ordered, bounded neighbor prefix', async t => {
+  const { client, store } = fixture();
+  t.after(() => store.close());
+  const calls = [];
+  let fail = false;
+  client.request = async (method, args) => {
+    assert.equal(method, 'thread/items/list');
+    assert.equal(args.turnId, 'turn');
+    calls.push(args.cursor);
+    if (args.cursor === 'large' && fail) throw new Error('Native page unavailable.');
+    const count = args.cursor === 'large' ? 50 : 1;
+    return { data: Array.from({ length: count }, (_, index) => ({
+      item: { id: `${args.cursor ?? 'anchor'}-${index}`, type: 'commandExecution', aggregatedOutput: 'x'.repeat(count === 50 ? 4096 : 8) },
+    })) };
+  };
+  const locator = cursor => ({ turn_id: 'turn', cursor, limit: 50 });
+  const process_page = locator(null), first = locator('first'), large = locator('large'), last = locator('last');
+  const args = { target: 'a', process_page };
+  const primary = await store.history(args);
+  assert.deepEqual(Object.keys(primary), ['entries']);
+  calls.length = 0;
+  assert.deepEqual(await store.history({ ...args, process_neighbors: [first, last] }), {
+    ...primary, neighbors: [await store.history({ ...args, process_page: first }), await store.history({ ...args, process_page: last })],
+  });
+  assert.deepEqual(calls.splice(0), [undefined, 'first', 'last', 'first', 'last']);
+
+  for (const nativeError of [false, true]) {
+    fail = nativeError;
+    const batch = await store.history({ ...args, process_neighbors: [first, large, last] });
+    assert.deepEqual(batch.entries, primary.entries);
+    assert.deepEqual(batch.neighbors.map(page => page.entries[0].id), ['first-0']);
+    assert.deepEqual(calls.splice(0), [undefined, 'first', 'large']);
+  }
+  assert.deepEqual(await store.history({ ...args, process_neighbors: [first], request_budget: 1 }), { ...primary, neighbors: [] });
+  assert.deepEqual(calls.splice(0), [undefined]);
+
+  fail = false;
+  const largePrimary = await store.history({ ...args, process_page: large });
+  assert.ok(JSON.stringify(largePrimary).length > 256000);
+  assert.deepEqual(await store.history({ ...args, process_page: large, process_neighbors: [last] }), { ...largePrimary, neighbors: [] });
+  assert.deepEqual(calls, ['large', 'large']);
+});
+
+test('process batch rejects unusable locators before making native requests', async t => {
+  const { store, requests } = fixture();
+  t.after(() => store.close());
+  const locator = cursor => ({ turn_id: 'turn', cursor, limit: 50 });
+  const primary = locator(null), args = { target: 'a', process_page: primary };
+  await assert.rejects(() => store.history({ target: 'a', process_neighbors: [] }), /require a primary page/);
+  for (const process_neighbors of [null, {}, [null], [locator('')], [{ ...locator('first'), limit: 51 }],
+    [{ ...locator('first'), turn_id: 'another' }], ['first', 'second', 'third', 'fourth'].map(locator)]) {
+    await assert.rejects(() => store.history({ ...args, process_neighbors }), /Invalid turn process neighbors/);
+  }
+  for (const process_neighbors of [[{ ...primary, cursor: undefined }], [locator('first'), locator('first')]]) {
+    await assert.rejects(() => store.history({ ...args, process_neighbors }), /Duplicate turn process page/);
+  }
+  assert.deepEqual(requests, []);
+});
+
 test('history combines turns in chronological order and resumes inside a turn', async () => {
   const { client, store } = fixture();
   const turns = ['new', 'middle', 'old'];

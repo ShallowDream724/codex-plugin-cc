@@ -924,10 +924,8 @@ test('failed discovery has a recovery action without an untargeted composer and 
   });
   $.clock.after = (_ms, fn) => { afters.push(fn); return { cancel() {} }; };
   closeUI(); const host = nativeHooks(hooks, $); registerUI(host.on); await openAgent($, 'a');
-  $.ui.scroll = async () => {
-    await host.dispatch('ui.scroll', { origin: { kind: 'plugin' }, by: 0, offset: 90, contentRows: 100, bodyRows: 10 });
-    return {};
-  };
+  // Preserve the native denial used by a read-only tail measurement.
+  $.ui.scroll = () => host.dispatch('ui.scroll', { origin: { kind: 'plugin' }, by: 0, offset: 90, contentRows: 100, bodyRows: 10 });
   const draw = () => hooks.find((h) => h.event === 'ui.render').fn($, { requestId: 'codex_subagent_activity', surface: 'desktop' }, () => null);
   let tree = await draw(); assert.equal(panes[0].title, 'Codex'); assert.match(JSON.stringify(tree), /helper version mismatch/);
   assert.equal(nodes(tree).find((node) => node.type === 'Input'), undefined); assert.equal(nodes(tree).find((node) => node.props.key === 'codex_older'), undefined);

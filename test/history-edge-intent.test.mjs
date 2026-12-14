@@ -554,6 +554,28 @@ test('continuous wheel inertia crossing a prepend keeps the committed reading po
   assert.equal(navigations(h), 2, 'subsequent sustained input reaches the new edge');
 });
 
+test('a fresh upward edge after a quiet interval can match an old inertia packet', async t => {
+  const h = await setup({ live: longEntries() }); t.after(h.close);
+  await h.nativeMove(-1000);
+  await waitFor(() => navigations(h) === 1 && !settling(h) && h.offset > 5);
+  const atTop = () => upward(h, messages(h).length + 10, -1);
+  const held = h.offset;
+  assert.equal((await atTop()).offset, held);
+  await pause(240);
+  await atTop();
+  await waitFor(() => navigations(h) === 2);
+});
+
+test('two dropped history paint posts at the hard edge need no extra wheel', async t => {
+  let posts = 0;
+  const h = await setup({ live: longEntries(), acceptSurfacePost: data => data.action !== 'navigate' || ++posts > 2 }); t.after(h.close);
+  const first = messages(h)[0];
+  await h.nativeMove(-1000);
+  await waitFor(() => !settling(h) && h.offset > 0 && messages(h)[0] !== first);
+  assert.equal(posts, 3);
+  assert.equal(navigations(h), 1);
+});
+
 test('one jump from older history settles at the newest footer through a delayed layout and refused commit', async t => {
   let mounted = true, delayedRows = 0, refused = false;
   const contentRows = tree => Math.max(20, tree.filter(n => n.type === 'Markdown').length + 10 + delayedRows);
@@ -637,6 +659,58 @@ test('one jump rechecks a reported end placement before revealing the latest foo
   const writes = endWrites(h.samples.slice(prior)), end = messages(h).length;
   assert.deepEqual(writes.map(sample => sample.after), [before, end]);
   assert.equal(h.offset, end);
+});
+
+test('one jump stays at the footer when an older band finishes measuring after placement', async t => {
+  const bandKey = 'codex_history_band_above_a';
+  const contentRows = tree => 120 + (tree.find(node => node.props.key === bandKey)?.props.height ?? 0);
+  const h = await setup({ live: longEntries(), bodyColumns: 82, vectorControls: true, nativeContentRows: contentRows });
+  t.after(h.close);
+  await h.nativeMove(-15);
+  await h.draw();
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_jump_a_viewport', data: { action: 'activate', expanded: false } }));
+  await h.waitNavigation();
+  assert.equal(h.offset, contentRows(h.painted) - 10);
+
+  const band = h.painted.find(node => node.props.key === bandKey);
+  const sensor = h.painted.find(node => node.props.key === 'codex_band_size_a_above');
+  assert.ok(band && sensor);
+  const placed = h.samples.length;
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+    data: { action: 'history-band-size', key: sensor.props.props.key, rows: band.props.height + 48 } }));
+  await h.waitNavigation();
+
+  assert.equal(h.offset, contentRows(h.painted) - 10, 'the late repaint keeps following the newly measured bottom');
+  assert.equal(endWrites(h.samples.slice(placed)).length, 1);
+});
+
+test('one jump verifies the new extent when an older band grows during end verification', async t => {
+  const bandKey = 'codex_history_band_above_a';
+  const contentRows = tree => 120 + (tree.find(node => node.props.key === bandKey)?.props.height ?? 0);
+  let jumping = false, release;
+  const h = await setup({ live: longEntries(), bodyColumns: 82, vectorControls: true, nativeContentRows: contentRows,
+    onProbeReply({ to }) {
+      if (jumping && to === 'end' && !release) return new Promise(resolve => { release = resolve; });
+    },
+  });
+  t.after(() => { release?.(); h.close(); });
+  await h.nativeMove(-15);
+  await h.draw();
+  jumping = true;
+  const jump = h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_jump_a_viewport', data: { action: 'activate', expanded: false } }));
+  await waitFor(() => release);
+  const previousEnd = h.offset;
+  const band = h.painted.find(node => node.props.key === bandKey);
+  const sensor = h.painted.find(node => node.props.key === 'codex_band_size_a_above');
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+    data: { action: 'history-band-size', key: sensor.props.props.key, rows: band.props.height + 48 } }));
+  await h.draw();
+  release();
+  await jump;
+  await h.waitNavigation();
+
+  assert.equal(contentRows(h.painted) - 10, previousEnd + 48);
+  assert.equal(h.offset, contentRows(h.painted) - 10, 'an older geometry sample cannot finish the jump');
 });
 
 test('a delayed read of the newest footer cannot undo the first upward wheel', async t => {
@@ -792,6 +866,66 @@ test('one native edge visit advances past many pages containing only folded proc
   assert.equal(navigations(h), 1);
   assert.ok(h.invalidations - draws < 12, 'twenty invisible cursor pages do not redraw the pane separately');
   assert.deepEqual(h.calls.filter(call => call.operation === 'ui_history' && call.args.cursor).map(call => call.args.cursor.index), Array.from({ length: 21 }, (_, i) => 20 - i));
+});
+
+test('a fast downward wheel cannot advance through a whole window of unresolved process rows', async t => {
+  const steps = Array.from({ length: 420 }, (_, i) => ({
+    id: `s${i}`, turn_id: 't', type: 'agentMessage', data: { text: `step-${i}` }, message: { phase: 'commentary' },
+  }));
+  const pages = Array.from({ length: 14 }, (_, i) => ({
+    type: 'turnProcessPage', turn_id: 't', cursor: String(i * 30), limit: 30,
+    ids: steps.slice(i * 30, (i + 1) * 30).map(entry => entry.id),
+  }));
+  const read = locator => ({ entries: steps.slice(Number(locator.cursor), Number(locator.cursor) + locator.limit) });
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const h = await setup({ bodyColumns: 72, nativeContentRows: tree => 40 + tree.filter(node => node.type === 'Markdown').length,
+    history: async ({ process_page: main, process_neighbors: neighbors = [] }) => {
+      if (!main) return { entries: pages, turns: [{ id: 't', status: 'completed', duration_ms: 6913182, history_start_loaded: true }], next_cursor: null };
+      await pending;
+      return { ...read(main), neighbors: neighbors.map(read) };
+    },
+  });
+  t.after(() => { release(); h.close(); });
+  await h.nativeMove(-15);
+  await h.press('turn_process_a:t');
+  await waitFor(() => h.calls.some(call => call.args.process_page));
+  await h.nativeMove(1000);
+  await h.waitNavigation();
+  assert.equal(navigations(h), 0, 'the temporary edge should not replace the unmeasured steps');
+  release();
+  await waitFor(() => messages(h).includes('step-0'));
+  await h.nativeMove(1000);
+  await waitFor(() => navigations(h) > 0 && !settling(h));
+});
+
+test('a sparse expanded process hydrates the middle, not just the first and last cached pages', async t => {
+  const count = 21;
+  const steps = Array.from({ length: count }, (_, i) => ({
+    id: `s${i}`, turn_id: 't', type: 'agentMessage', data: { text: `step-${i}` }, message: { phase: 'commentary' },
+  }));
+  const turn = { id: 't', status: 'completed', duration_ms: 6913182, final_item_id: 'final', history_start_loaded: true };
+  const references = steps.map(({ id }, i) => ({ type: 'turnProcessPage', turn_id: 't', cursor: String(i), limit: 50, ids: [id] }));
+  const final = { ...entry('final'), id: 'final', message: { phase: 'final_answer', is_final: true } };
+  const reads = [], read = locator => {
+    reads.push(Number(locator.cursor));
+    return { entries: [steps[Number(locator.cursor)]] };
+  };
+  const h = await setup({ bodyColumns: 74, nativeContentRows: 100, history: ({ process_page: main, process_neighbors: neighbors = [] }) => {
+    if (!main) return { entries: [...references, final], turns: [turn], next_cursor: null };
+    return { ...read(main), neighbors: neighbors.map(read) };
+  } }); t.after(h.close);
+  assert.deepEqual(reads, []);
+  await h.press('turn_process_a:t');
+  await waitFor(() => messages(h).includes('step-20'));
+  await h.waitNavigation();
+  assert.deepEqual(messages(h).filter(text => text.startsWith('step-')), steps.map(step => step.data.text));
+  assert.equal(reads.length, count, 'resident pages must not evict one another');
+  assert.ok(h.calls.filter(({ args }) => args.process_page).length <= 1 + Math.ceil(count / 4));
+  const paints = h.invalidations;
+  await h.nativeMove(10); await h.nativeMove(-5); await h.waitNavigation();
+  assert.equal(reads.length, count);
+  assert.ok(h.invalidations - paints <= 2, 'cache hits do not cause a cascade of redraws');
 });
 
 test('an opened 24-hour process reaches uncached earlier steps with ordinary upward navigation', async t => {
@@ -1076,6 +1210,81 @@ test('new activity at the bottom supersedes a pending automatic short-pane fill'
   await h.host.surface(() => h.host.dispatch('ui.message', { element: 'codex_navigation_sync_a', data: { action: 'navigate', token: oldRequest } }));
   version++; await h.tick(); await h.waitNavigation();
   assert.ok(hasMessage(h, 'message-3'), 'a late fill callback cannot freeze later revisions');
+});
+
+test('a measured long process advances and reverses through its lower strip without a masked window shift', async t => {
+  const steps = Array.from({ length: 360 }, (_, i) => ({
+    id: `s${i}`, turn_id: 't', type: 'agentMessage', data: { text: `step-${i}` }, message: { phase: 'commentary' },
+  }));
+  const h = await setup({ bodyColumns: 72, nativeContentRows: 300,
+    history: () => ({ entries: steps, turns: [{ id: 't', status: 'completed', duration_ms: 6913182, history_start_loaded: true }], next_cursor: null }),
+  }); t.after(h.close);
+  await h.nativeMove(-90);
+  await h.press('turn_process_a:t');
+  const report = async (name, rows) => {
+    const sensor = await waitFor(() => h.painted.find(node => node.props.key === 'codex_band_size_a_' + name));
+    await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+      data: { action: 'history-band-size', key: sensor.props.props.key, rows } }));
+  };
+  await report('below', 58);
+  await report('prefix', 232);
+  const first = messages(h)[0], oldLast = messages(h).at(-1);
+  const writes = h.scrolls.length;
+  await h.nativeMove(260 - h.offset);
+  await waitFor(() => h.painted.some(node => node.props.key === 'codex_resident_core_a'));
+  assert.ok(messages(h).includes(oldLast));
+  assert.notEqual(messages(h).at(-1), oldLast);
+  await h.nativeMove(-35);
+  await waitFor(() => messages(h)[0] === first);
+  assert.equal(h.scrolls.length, writes);
+  assert.equal(navigations(h), 0);
+});
+
+test('an oversized restored upper strip gives its spare space to earlier records before it enters view', async t => {
+  const h = await setup({ bodyColumns: 72, nativeContentRows: 500, live: longEntries() });
+  t.after(h.close);
+  const upper = () => h.painted.find(node => node.props.key === 'codex_history_band_above_a');
+  const report = async rows => {
+    const sensor = h.painted.find(node => node.props.key === 'codex_band_size_a_above');
+    await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+      data: { action: 'history-band-size', key: sensor.props.props.key, rows } }));
+  };
+  await report(150); await h.waitNavigation();
+  await h.nativeMove(200 - h.offset);
+  await report(55);
+  assert.equal(upper().props.height, 150);
+  const first = nodes(upper()).find(node => node.type === 'Markdown').props.text;
+  const writes = h.scrolls.length;
+  await h.nativeMove(107 - h.offset);
+  const core = await waitFor(() => h.painted.find(node => node.props.key === 'codex_resident_core_a'));
+  assert.equal(core.props.height, 55);
+  assert.equal(upper().props.height, 95);
+  assert.equal(nodes(core).find(node => node.type === 'Markdown').props.text, first);
+  assert.ok(nodes(upper()).some(node => node.type === 'Markdown' && node.props.text !== first));
+  assert.equal(h.offset, 107);
+  assert.equal(h.scrolls.length, writes);
+});
+
+test('a lower band measured during a history swap opens to that height without another size event', async t => {
+  let release, held = false;
+  const h = await setup({ bodyColumns: 72, nativeContentRows: 180, live: longEntries(),
+    onMeasurement: key => {
+      if (!held && key.startsWith('codex_read_anchor_') && settling(h)) {
+        held = true;
+        return new Promise(resolve => { release = resolve; });
+      }
+    },
+  });
+  t.after(() => { release?.(); h.close(); });
+  await h.nativeMove(-1000);
+  const sensor = await waitFor(() => held && h.painted.find(node => node.props.key === 'codex_band_size_a_below'));
+  const lower = () => h.painted.find(node => node.props.key === 'codex_history_band_below_a');
+  const naturalRows = lower().props.height + 47;
+  await h.host.surface(() => h.host.dispatch('ui.message', { element: sensor.props.key,
+    data: { action: 'history-band-size', key: sensor.props.props.key, rows: naturalRows } }));
+  release();
+  await waitFor(() => !settling(h));
+  assert.equal(lower().props.height, naturalRows + 1);
 });
 
 test('a measured downstream band exposes live content to ordinary scrolling while the reader stays still', async t => {
