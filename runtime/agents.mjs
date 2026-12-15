@@ -18,6 +18,7 @@ const CONTINUE = 'Continue the existing task from the compacted context. Do not 
 const STARTED_TURN_ID = Symbol('startedTurnId');
 const ACTIVE = new Set(['starting', 'running', 'waiting', 'compacting']);
 const TERMINAL = new Set(['completed', 'failed', 'interrupted', 'unknown']);
+const CLOSE_REASONS = new Set(['host_lease_expired', 'session_ended']);
 const USER_PAUSE_CONFIRMATION_MS = 10000;
 const USER_PAUSE_UI_RESPONSE_MS = 1500;
 const isPauseReceipt = event => event.kind === 'user_action_receipt' && event.origin === 'user' && event.action === 'interrupt';
@@ -1732,7 +1733,11 @@ export class AgentController extends EventEmitter {
     clearTimeout(a.reconcileTimer); a.reconcileTimer = null; a.reconcileDelay = null;
     a.pending = a.pending.filter((request) => request.params.threadId !== a.threadId || request.params.turnId !== turn.id);
     this.pruneRequestEvents(a);
-    if (this.closing || a.interrupted || turn.status === 'interrupted') { a.recovery = null; this.finish(a, 'interrupted', {}); return; }
+    if (this.closing || a.interrupted || turn.status === 'interrupted') {
+      a.recovery = null;
+      this.finish(a, 'interrupted', this.closeReason ? { reason: this.closeReason } : {});
+      return;
+    }
     const action = a.startAction?.turnId === turn.id ? a.startAction.action : undefined;
     if (turn.status === 'failed' && nonempty(a.model) && (providerModelUnavailable(turn.error) || !turn.error?.codexErrorInfo && a.modelUnavailableTurnId === turn.id)) {
       this.recordRejectedTurnModel(a, turn.id);
@@ -2029,7 +2034,9 @@ export class AgentController extends EventEmitter {
     a.reconcileTurnId = a.turnId ?? a.reconcileTurnId;
     if (a.turnOrigin !== 'user') a.parentContinuationPending = true;
     a.turnId = null; a.status = 'unknown'; a.activity = 'connection closed'; a.terminalEmitted = true;
-    this.publish(a, 'unknown', a.replacementAttempt ? this.unknownReplacementDetails(a) : { reason });
+    const details = a.replacementAttempt ? this.unknownReplacementDetails(a) : { reason };
+    if (this.closeReason) details.reason = this.closeReason;
+    this.publish(a, 'unknown', details);
   }
 
   markPauseConnectionLost(a) {
@@ -2040,8 +2047,9 @@ export class AgentController extends EventEmitter {
     return true;
   }
 
-  close() {
+  close(reason) {
     if (this.closePromise) return this.closePromise;
+    this.closeReason = CLOSE_REASONS.has(reason) ? reason : undefined;
     this.closing = true;
     this.closePromise = Promise.resolve().then(() => this.shutdown());
     return this.closePromise;

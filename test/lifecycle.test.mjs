@@ -4,6 +4,7 @@ import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readdir, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -354,4 +355,52 @@ test('idle lease is monotonic and gives resumed callers time to renew', () => {
   assert.equal(lease.expired(), false);
   for (time = 10020; time <= 10100; time += 10) assert.equal(lease.expired(), false);
   assert.equal(lease.expired(), true);
+});
+
+test('a followup survives passive observations alone across idle checks, then retires after completion', async t => {
+  const directory = await temporary(t), controller = new FixtureController();
+  let now = 0, running = false;
+  controller.hasActiveWork = () => running;
+  controller.dispatch = async operation => {
+    if (operation === 'followup_task') running = true;
+    return { agents: [], running };
+  };
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.method(performance, 'now', () => now);
+  const helper = await serve('fixture', { directory, clientFactory: () => new FixtureClient(), controllerFactory: () => controller });
+  t.after(() => helper.shutdown());
+  const followup = await call(helper.endpoint, { operation: 'followup_task', requestId: 'followup', args: { target: 'a', message: 'continue' } });
+  assert.equal(followup.running, true);
+  for (let i = 0; i < 22; i++) {
+    const observed = await call(helper.endpoint, { operation: 'observe', args: { deliver: false } });
+    assert.equal(observed.running, true);
+    now += 10000;
+    t.mock.timers.tick(10000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(helper.ready(), true);
+  }
+  running = false;
+  now += 10000;
+  t.mock.timers.tick(10000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(helper.ready(), false);
+});
+
+test('health probes alone do not keep an abandoned agent alive and shutdown carries the lease reason', async t => {
+  const directory = await temporary(t), controller = new FixtureController();
+  let now = 0, reason;
+  controller.hasActiveWork = () => true;
+  controller.close = async value => { reason = value; controller.closed = true; };
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.method(performance, 'now', () => now);
+  const helper = await serve('fixture', { directory, clientFactory: () => new FixtureClient(), controllerFactory: () => controller });
+  t.after(() => helper.shutdown());
+  for (let i = 0; i < 10; i++) {
+    assert.equal((await call(helper.endpoint, { operation: 'health' })).active, true);
+    now += 10000;
+    t.mock.timers.tick(10000);
+  }
+  assert.equal(helper.ready(), false);
+  await helper.shutdown();
+  assert.equal(reason, 'host_lease_expired');
 });

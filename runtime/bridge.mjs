@@ -189,7 +189,7 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
   const unused = createIdleLease();
   const ready = () => !shuttingDown && listening && client?.ready === true && !controller?.closed && !controller?.closing;
   const assertConnected = () => { if (shuttingDown || !client?.ready) throw new Error('App-server closed during helper initialization.'); };
-  const shutdown = () => {
+  const shutdown = reason => {
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
     clearInterval(lease);
@@ -199,7 +199,7 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
       await startupFinished;
       server?.close();
       activity?.close();
-      try { await controller?.close(); }
+      try { await controller?.close(reason); }
       finally {
         try { await client?.close(); }
         finally {
@@ -259,8 +259,10 @@ export async function serve(owner, { directory = ownerDirectory(owner), clientFa
     // Host-lease expiry intentionally cleans up owned work after the host is
     // gone. Build upgrades use the separate, active-work-safe idle_shutdown.
     lease = setInterval(() => {
-      if (idle.expired()) { void shutdown().catch(() => exit(1)); return; }
-      if (unused.expired()) void server.stopIfIdle?.(0).catch(() => {});
+      if (idle.expired()) { void shutdown('host_lease_expired').catch(() => exit(1)); return; }
+      // Passive observations renew the host lease, not the usage clock.
+      // stopIfIdle checks admission synchronously and returns a status object.
+      if (unused.expired()) server.stopIfIdle(0);
     }, 10000);
   } catch (error) {
     failure = error;
@@ -294,6 +296,11 @@ export async function main(argv = process.argv.slice(2)) {
   if (body.operation === 'observe' && body.args?.presence) await recordClaudePresence(dir, body.args.presence, true);
   const endpointPath = join(dir, 'endpoint.json');
   const existing = await probe(endpointPath);
+  if (body.operation === 'observe' && body.args?.renew_only) {
+    // Never start or upgrade a worker just to keep a stalled observer alive.
+    if (!existing?.health.ready || existing.health.protocol !== PROTOCOL) return { offline: true };
+    return call(existing.endpoint, { operation: 'observe', args: { renew_only: true, deliver: false, lease_id: body.args.lease_id } }, 2000);
+  }
   if (body.operation === 'ui_interrupt_all' && !existing) {
     const lockExists = async name => { try { await readdir(join(dir, name)); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } };
     if (await readJson(endpointPath, null) || await lockExists('service') || await lockExists('starting')) return { error: { code: 'action_status_unknown', message: 'The session helper cannot be reached; agent status is unconfirmed.' } };

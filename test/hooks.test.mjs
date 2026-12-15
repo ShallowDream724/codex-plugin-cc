@@ -265,6 +265,43 @@ test('queued prompt owns delivery until final append, renews lease, and lets too
   assert.deepEqual(h.logs, []);
 });
 
+test('an unmatched root tool boundary renews a silent helper without claiming notifications', async t => {
+  let now = 10000;
+  t.mock.method(Date, 'now', () => now);
+  const h = await setup(() => ({}));
+  await h.start();
+  await h.call('followup_task', { target: 'a', message: 'continue' });
+  await h.boundary(); await tick();
+  assert.equal(h.calls.length, 1);
+  now += 30000;
+  await h.boundary({ agentId: 'child' }); await tick();
+  assert.equal(h.calls.length, 1);
+  await h.boundary(); await tick();
+  assert.deepEqual(h.calls.at(-1).args, { renew_only: true, deliver: false });
+  await h.boundary(); await tick();
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.prompts, []);
+});
+
+test('a pending native append can renew the host and delivery without claiming or submitting twice', async t => {
+  let now = 10000, notes = 0;
+  t.mock.method(Date, 'now', () => now);
+  const pending = deferred();
+  const h = await setup(body => body.operation === 'observe' && body.args.deliver ? { delivery_id: 'note', events: [event()] } : {});
+  h.setAppendNote(async args => { notes++; await pending.promise; return { message: args.message }; });
+  await h.start(); await h.emit('turn.start', { turnId: 'turn' });
+  const boundary = h.toolStep(); await tick();
+  try {
+    assert.equal(notes, 1);
+    for (let i = 0; i < 12; i++) { now += 10000; await h.observe(); await tick(); }
+    const renewals = h.calls.filter(call => call.args.renew_only);
+    assert.equal(renewals.length, 6);
+    assert.ok(renewals.every(call => !call.args.deliver && call.args.lease_id === 'note' && !call.restore));
+    assert.equal(notes, 1);
+  } finally { pending.resolve(); await boundary; }
+  assert.equal(h.calls.filter(call => call.operation === 'confirm').length, 1);
+});
+
 test('supported step boundary preserves stream and result, observing only after downstream completes', async () => {
   const h = await setup(body => body.operation === 'observe' && body.args.deliver ? { events: [event()], delivery_id: 'step' } : {});
   let notes = 0;

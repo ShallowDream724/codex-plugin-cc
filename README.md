@@ -4,7 +4,7 @@
 
 仓库：[ShallowDream724/codex-plugin-cc](https://github.com/ShallowDream724/codex-plugin-cc)。本插件的开发、文档与安装入口统一使用默认 **main** 分支。
 
-当前开发版本为 **0.2.0-rc.52**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
+当前开发版本为 **0.2.0-rc.53**。本插件从 `y-cruce/codex-plugin-cc` 精简而来，运行时依赖 Node.js 和 Codex CLI。
 
 ## 安装条件
 
@@ -256,7 +256,9 @@ Desktop 使用全宽原生输入框，省略 `submitLabel` 隐藏框旁提交键
 
 不再需要的失败或已完成代理可用 `close_agent` 清理；有活动任务、待回答请求或活动后代时保留。关闭后旧插件代理 ID 不再可用，但可用原生线程 ID 重新接入；原生历史始终保留。
 
-正常会话结束会关闭所属桥接进程；宿主失联后约 90 秒租约过期，清理所属任务。等待和每 10 秒的本机后台观察会续租；它不是任务执行时限，也不产生模型心跳。下次由 `followup_task` 恢复原线程，不自动重跑旧任务。中断等待只结束等待订阅，不中断正在工作的 Codex。
+Codex 执行长任务时，Claude 可以继续使用其他工具。插件每 10 秒在本机观察一次，`wait_agent` 等待期间也会续租，无需额外调用工具保活。中断等待只结束这次等待，Codex 继续工作。
+
+Claude 会话结束时，插件会关闭所属桥接进程。若宿主持续失联超过约 90 秒，插件会清理所属任务。由这两种情况触发的关停，事件中的 `reason` 分别为 `session_ended` 和 `host_lease_expired`。若状态是 `unknown`，请先查询代理状态再决定是否用 `followup_task` 续接。插件不会自动重跑旧任务。
 
 断电或系统重启后，恢复的是代理登记和原生历史，不会自动让全部代理继续工作。未被用户手动暂停的代理，可由 Claude 明确对所需代理调用 `followup_task` 续接；用户单独或批量暂停的标记仍保留，需用户直接恢复。
 

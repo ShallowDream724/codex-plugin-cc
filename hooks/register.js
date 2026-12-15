@@ -23,6 +23,7 @@ let active = false;
 let activityEpoch = 0;
 let waiters = 0;
 let observing = false;
+let lastContact = 0, renewing = false;
 let notificationPending;
 let recoveryEvidence;
 let wakePending;
@@ -38,6 +39,7 @@ const relayHost = { session: undefined, receipts: new Map() };
 async function bridge($, operation, args = {}, extras = {}) {
   const restore = operation !== 'shutdown' ? recoveryEvidence : undefined;
   const value = await requestBridge($, operation, args, { ...(restore ? { restore } : {}), ...extras });
+  if (!value?.offline && !value?.error) lastContact = Date.now();
   if (restore && recoveryEvidence === restore && value && !value.offline && !value.error) {
     recoveryEvidence = undefined;
     for (const observation of restore.observations) {
@@ -170,9 +172,22 @@ async function handle($, e, next, operation) {
   } catch (error) { return { result: JSON.stringify({ error: { code: 'plugin_error', message: String(error.message || error) } }) }; }
 }
 
+// Keep liveness independent of delivery. If a previous observer is still
+// waiting on the host, renew only after two missed normal polling intervals.
+// Never claim another event, replay a confirmation or start a new helper.
+function renewIfDue($) {
+  if (!active || renewing || !lastContact || Date.now() - lastContact < 20000) return;
+  renewing = true;
+  lastContact = Date.now();
+  const lease_id = notificationPending || deliveries.keys().next().value;
+  void requestBridge($, 'observe', { renew_only: true, deliver: false, ...(lease_id ? { lease_id } : {}) })
+    .catch(() => {}).finally(() => { renewing = false; });
+}
+
 async function observe($, atBoundary = false, signal) {
   const session = relayHost.session?.registered !== false ? relayHost.session : undefined;
-  if ((!active && !session) || observing) return;
+  if (!active && !session) return;
+  if (observing) { renewIfDue($); return; }
   const epoch = activityEpoch;
   observing = true;
   let reobserve = false;
@@ -190,11 +205,11 @@ async function observe($, atBoundary = false, signal) {
       ...(pendingDelivery ? { lease_id: pendingDelivery } : {}), ...(requests ? { include_pending_requests: true } : {})
     });
     if (result.relay) void dispatchRelay($, relayHost, result.relay, session, pausedAfterStop || signal?.aborted);
-    if (result.offline) { if (epoch === activityEpoch) active = false; return; }
+    if (result.offline) { if (!session && epoch === activityEpoch) active = false; return; }
     if (result.error) return;
     if (epoch === activityEpoch) {
       active = true;
-      await observeUI($, result);
+      void observeUI($, result).catch(() => {});
     }
     if (result.events?.length && result.delivery_id) {
       // Recheck after the async bridge: a tool wait may have started meanwhile.
@@ -250,7 +265,8 @@ function matchesBoundary(steps) {
 }
 
 async function observeBoundary($, steps, signal) {
-  if (signal?.aborted || !busyTurns.size || !matchesBoundary(steps)) return;
+  if (signal?.aborted) return;
+  if (!busyTurns.size || !matchesBoundary(steps)) { renewIfDue($); return; }
   await observe($, steps, signal).catch(() => {});
 }
 
@@ -329,7 +345,7 @@ export function register(on, options = {}) {
       if (wait && step) step.waitRetained = true;
       if (!step?.hasTools || (step.waitPlanned && !step.waitRetained)) steps.delete(turn);
     }
-    await observeBoundary($, steps, next.signal);
+    if (!e.agentId) await observeBoundary($, steps, next.signal);
     return result;
   });
   on('session.append', { door: 'prompt' }, handleAppend);

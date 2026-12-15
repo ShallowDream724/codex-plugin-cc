@@ -2012,9 +2012,38 @@ test('transport loss and an unconfirmed shutdown interrupt leave the exact turn 
   const sending = controller.dispatch('send_message', { target: agent.id, message: 'pending' });
   client.emit('closed'); await assert.rejects(sending, /closed/); assert.equal(controller.snapshot().agents[0].status, 'unknown');
   assert.equal(controller.find(agent.id).reconcileTurnId, agent.turn_id);
+  assert.equal(controller.eventsAfter().at(-1).reason, 'connection_closed');
   const second = await setup(t); await second.spawn(); await second.controller.close();
   assert.equal(second.controller.snapshot().agents[0].status, 'unknown');
   assert.equal(second.controller.find('thread-1').reconcileTurnId, 'turn-1');
+  assert.equal(second.controller.eventsAfter().at(-1).reason, 'controller_closed');
+});
+
+test('explicit shutdown reports its reason and whether the followup interruption was confirmed', async t => {
+  for (const reason of ['host_lease_expired', 'session_ended']) {
+    for (const outcome of ['confirmed', 'acknowledged', 'disconnected']) {
+      await t.test(`${reason}: ${outcome}`, async t => {
+        const { client, controller, spawn } = await setup(t);
+        const agent = await spawn();
+        client.complete();
+        const { turn_id: turnId } = await controller.dispatch('followup_task', { target: agent.id, message: 'Continue the task' });
+        client.handler = (method, params) => {
+          if (method !== 'turn/interrupt') return;
+          if (outcome === 'confirmed') client.complete(params.threadId, params.turnId, 'interrupted');
+          if (outcome === 'disconnected') client.emit('closed');
+          return {};
+        };
+
+        await controller.close(reason);
+
+        const kind = outcome === 'confirmed' ? 'interrupted' : 'unknown';
+        const events = controller.eventsAfter().filter(event => event.turn_id === turnId);
+        assert.deepEqual(events.map(event => [event.agent_id, event.kind, event.reason]), [[agent.id, kind, reason]]);
+        assert.equal(controller.snapshot().agents[0].status, kind);
+        if (kind === 'unknown') assert.equal(controller.find(agent.id).reconcileTurnId, turnId);
+      });
+    }
+  }
 });
 
 test('close interrupts known root and descendant turns once and prevents new work or overflow recovery', async (t) => {
@@ -2043,7 +2072,9 @@ test('close interrupts known root and descendant turns once and prevents new wor
   assert.equal(interruptRequests.length, 2);
   assert.equal(controller.closed, true);
   assert.equal(controller.snapshot().agents[0].status, 'interrupted');
-  assert.equal(controller.eventsAfter(0).filter((event) => event.kind === 'interrupted').length, 1);
+  const interrupted = controller.eventsAfter(0).filter((event) => event.kind === 'interrupted');
+  assert.equal(interrupted.length, 1);
+  assert.equal(interrupted[0].reason, undefined);
 });
 
 test('native interruption failures do not prevent shutdown and already closed transport is skipped', async (t) => {

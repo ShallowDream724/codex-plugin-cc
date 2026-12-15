@@ -76,7 +76,7 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
     const { operation, args = {}, requestId } = body;
     if (operation === 'health') return { ...(getHealth ? await getHealth() : { ready: !controller.closed && !controller.closing }),
       ...(stopping ? { ready: false } : {}), capabilities: ['idle_shutdown'] };
-    if (operation === 'shutdown') { setImmediate(onShutdown); return { stopped: true }; }
+    if (operation === 'shutdown') { setImmediate(onShutdown, 'session_ended'); return { stopped: true }; }
     if (requiredProtocol !== undefined && body.protocolVersion !== requiredProtocol) {
       throw Object.assign(new Error('Restart Claude Code to load the current Codex plugin bridge.'), { code: 'bridge_version_mismatch' });
     }
@@ -105,6 +105,7 @@ export function createBroker({ controller, token, receipts = {}, saveReceipts = 
     if (operation === 'release') return delivery.release(args.delivery_id);
     if (operation === 'observe') {
       if (args.lease_id) await delivery.renew(args.lease_id);
+      if (args.renew_only) return { renewed: true };
       const listed = await controller.dispatch('list_agents', { includeModelDiagnostics: false });
       // Collect a short burst in one unsolicited prompt. Explicit waits and
       // UI-only reads never wait for this interval or for a prompt lease.

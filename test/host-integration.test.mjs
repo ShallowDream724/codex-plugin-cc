@@ -133,9 +133,14 @@ async function startProvider(contextMode) {
         const shapes = (body.messages || []).flatMap((message) => Array.isArray(message.content) ? message.content : []).filter((block) => block.type === 'tool_result').map((block) => ({ is_error: block.is_error, contentType: typeof block.content, blockTypes: Array.isArray(block.content) ? block.content.map((part) => part.type) : undefined }));
         assert.ok(agent, `spawn result must traverse the native host (parsed keys: ${JSON.stringify(values.map((value) => Object.keys(value)))}; shapes: ${JSON.stringify(shapes)}; registered plugin tool count: ${(body.tools || []).filter((tool) => tool.name?.includes('codex')).length})`);
         assert.equal(agent.reasoning_effort, 'high', 'the spawn result must report the requested effort');
-        call = { name: 'wait_agent', input: {} };
+        // The host can append the question alongside the spawn result. An
+        // acknowledged question will not wake another wait before we answer.
+        call = { name: 'wait_agent', input: { timeout_ms: question ? 0 : 5000 } };
       }
-      else if (count === 2) { assert.ok(question, 'wait must return the synthetic Codex question'); call = { name: 'answer_agent', input: { target: question.agent_id, request_id: question.request_id, answer: { answers: { choice: { answers: ['Proceed'] } } } } }; }
+      else if (count === 2) {
+        assert.equal(events.filter(event => event.kind === 'question').length, 1, 'the host must deliver the question exactly once via append or wait');
+        call = { name: 'answer_agent', input: { target: question.agent_id, request_id: question.request_id, answer: { answers: { choice: { answers: ['Proceed'] } } } } };
+      }
       else if (count === 3) call = { name: 'wait_agent', input: {} };
       else if (count === 4) {
         assert.ok(complete, `wait must return synthetic completion (latest result: ${JSON.stringify(latest)})`);

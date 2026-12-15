@@ -36,6 +36,19 @@ test('local transport requires a session secret', async t => {
   assert.equal(response.status, 403); assert.equal(controller.calls.length, 0);
 });
 
+test('renewal keeps an existing delivery alive without listing or claiming any new work', async t => {
+  const calls = [];
+  const { post, controller } = await setup(t, {
+    onActivity: op => calls.push(op), deliveryStore: { renew: async id => calls.push(id) },
+  });
+  controller.publish('completed');
+  const result = await post({ operation: 'observe', args: { renew_only: true, lease_id: 'held', deliver: false } });
+  assert.deepEqual(result.body, { renewed: true });
+  assert.deepEqual(calls, ['observe', 'held']);
+  assert.equal(controller.calls.length, 0);
+  assert.equal(controller.events.length, 1);
+});
+
 test('automatic observation delivers nearby independent results in one notification', async t => {
   const { post, controller } = await setup(t);
   const collecting = Promise.withResolvers();
